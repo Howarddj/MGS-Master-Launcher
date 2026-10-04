@@ -1,0 +1,1 @@
+Place the game background images here, using the filenames defined in the launcher (for example mgs3.png, mgs2.png, mgs.png, etc.).

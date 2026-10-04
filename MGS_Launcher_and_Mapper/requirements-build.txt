@@ -1,0 +1,5 @@
+# Windows release build environment for MGS.
+# Python: 3.13.x
+PyInstaller==6.22.3
+pygame==2.6.1
+Pillow
