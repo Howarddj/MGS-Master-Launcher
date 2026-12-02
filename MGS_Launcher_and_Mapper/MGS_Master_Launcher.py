@@ -85,6 +85,8 @@ TITLE_GROUP_GAP = 20  # visible gap between METAL GEAR and MASTER LAUNCHER
 TITLE_METAL_GEAR_SIZE = 30
 TITLE_MASTER_LAUNCHER_SIZE = 24
 PANEL_RADIUS = 6
+HIDE_BUTTON_RECT = (750, 78, 990, 110)
+FOLDERS_BUTTON_RECT = (1000, 78, 1250, 110)
 
 # Background image scale relative to the 1280x720 viewport.
 # Change this one value to make the moving background larger or smaller.
@@ -315,6 +317,25 @@ class Launcher:
             self._controller_mapping_file = os.path.join(BASE_DIR, "controller_mappings.json")
             self._controller_embedded_mapping_file = self._controller_mapping_file
         self._load_imported_controller_mappings()
+
+        # Persistent launcher options (hide uninstalled games, extra game
+        # installation folders). Stored beside the EXE / script so they
+        # survive restarts, exactly like controller_mappings.json.
+        if getattr(sys, "frozen", False):
+            self._settings_file = os.path.join(
+                os.path.dirname(os.path.abspath(sys.executable)),
+                "launcher_settings.json",
+            )
+        else:
+            self._settings_file = os.path.join(BASE_DIR, "launcher_settings.json")
+        self.hide_uninstalled = False
+        # Extra Steam library roots (folders that contain "steamapps").
+        self.custom_library_dirs = []
+        # Manually assigned per-game installation folders: {game name: path}.
+        self.custom_game_dirs = {}
+        self._folder_dialog = None
+        self._load_settings()
+
         self._linux_input_devices = []
         self._linux_js_devices = []
         self._linux_input_states = {}
@@ -425,6 +446,11 @@ class Launcher:
         bind_target("<KeyPress-x>", lambda e: self._keyboard_action("launch", self.launch_selected))
         bind_target("<KeyPress-X>", lambda e: self._keyboard_action("launch", self.launch_selected))
         bind_target("<Tab>", lambda e: self._keyboard_action("sort", self.cycle_sort))
+        bind_target("<KeyPress-h>", lambda e: self._keyboard_action("toggle_installed", self.toggle_hide_uninstalled))
+        bind_target("<KeyPress-H>", lambda e: self._keyboard_action("toggle_installed", self.toggle_hide_uninstalled))
+        bind_target("<Control-o>", self.open_game_folders)
+        bind_target("<Control-O>", self.open_game_folders)
+        bind_target("<F2>", self.open_game_folders)
 
         for number in range(1, 5):
             bind_target(
@@ -456,7 +482,7 @@ class Launcher:
                 "close_back": "close",
             }
             action = aliases.get(action, action)
-            if action not in ("up", "down", "left", "right", "launch", "filter_prev", "filter_next", "sort", "close"):
+            if action not in ("up", "down", "left", "right", "launch", "filter_prev", "filter_next", "sort", "close", "toggle_installed"):
                 continue
             if isinstance(control, dict) and control.get("type"):
                 item = dict(control)
@@ -512,7 +538,7 @@ class Launcher:
                         action = str(test.get("action", "")).strip().lower().replace(" ", "_").replace("-", "_")
                         action = {"filter_previous": "filter_prev", "filter_next": "filter_next", "confirm": "launch", "sort_menu": "sort", "close_back": "close"}.get(action, action)
                         detected = test.get("detected")
-                        if action not in ("up", "down", "left", "right", "launch", "filter_prev", "filter_next", "sort", "close") or not isinstance(detected, dict):
+                        if action not in ("up", "down", "left", "right", "launch", "filter_prev", "filter_next", "sort", "close", "toggle_installed") or not isinstance(detected, dict):
                             continue
                         event = str(detected.get("event", "")).upper()
                         if event in ("JOYBUTTONDOWN", "JOYBUTTONSTATE"):
@@ -655,6 +681,7 @@ class Launcher:
                 "filter_next": {"type":"button","index":5},
                 "close": {"type":"button","index":6},
                 "sort": {"type":"button","index":7},
+                "toggle_installed": {"type":"button","index":3},
                 "up": {"type":"hat","index":0,"position":[0,1]},
                 "down": {"type":"hat","index":0,"position":[0,-1]},
                 "left": {"type":"hat","index":0,"position":[-1,0]},
@@ -665,6 +692,7 @@ class Launcher:
                 "launch": {"type":"button","index":0},
                 "close": {"type":"button","index":4},
                 "sort": {"type":"button","index":6},
+                "toggle_installed": {"type":"button","index":3},
                 "filter_prev": {"type":"button","index":9},
                 "filter_next": {"type":"button","index":10},
                 "up": {"type":"button","index":11},
@@ -837,10 +865,18 @@ class Launcher:
 
     def close_launcher(self, event=None):
         """Close the launcher completely when ESC is pressed."""
+        if event is not None and self._folder_dialog is not None:
+            # ESC inside the game-folder window only closes that window.
+            self._close_folder_dialog()
+            return "break"
         self.close_input_devices()
         self.root.destroy()
 
     def _keyboard_action(self, _action, callback, *args):
+        # bind_all also fires inside the game-folder window; don't drive
+        # the launcher list from there.
+        if self._folder_dialog is not None:
+            return
         self.input_mode = "KEYBOARD"
         self.last_input_time = time.monotonic()
         callback(*args)
@@ -1244,6 +1280,7 @@ class Launcher:
             # Face/shoulder/start buttons remain independent of navigation.
             for name, action in ((
                 ("A", "launch"),
+                ("Y", "toggle_installed"),
                 ("START", "sort"),
                 ("LEFTSHOULDER", "filter_prev"),
                 ("RIGHTSHOULDER", "filter_next"),
@@ -1491,6 +1528,8 @@ class Launcher:
         self.last_input_time = time.monotonic()
 
     def _controller_action(self, action):
+        if self._folder_dialog is not None:
+            return
         if action == "up":
             self.move_selection(-1)
         elif action == "down":
@@ -1507,6 +1546,8 @@ class Launcher:
             self.cycle_filter(1)
         elif action == "close":
             self.close_launcher()
+        elif action == "toggle_installed":
+            self.toggle_hide_uninstalled()
 
     def _emit_controller_action(self, action):
         self._mark_controller()
@@ -1540,6 +1581,8 @@ class Launcher:
                             self._emit_controller_action("filter_next")
                         elif code == 315:
                             self._emit_controller_action("sort")
+                        elif code == 307:
+                            self._emit_controller_action("toggle_installed")
                 elif event_type == 3 and code in (0, 1, 16, 17):
                     threshold = 12000
                     # 0/1 are the left stick axes. 16/17 are the common
@@ -1605,6 +1648,8 @@ class Launcher:
                                 self._emit_controller_action("filter_next")
                             elif number == 7:
                                 self._emit_controller_action("sort")
+                            elif number == 3:
+                                self._emit_controller_action("toggle_installed")
                             elif number in (11, 13):
                                 self._emit_controller_action("up" if number == 11 else "down")
                             elif number in (14, 12):
@@ -1686,6 +1731,7 @@ class Launcher:
                 (0x0004, "left"),     # D-pad left
                 (0x0008, "right"),    # D-pad right
                 (0x1000, "launch"),   # A
+                (0x8000, "toggle_installed"),  # Y
                 (0x0010, "sort"),     # Start
                 (0x0100, "filter_next"),  # LB
                 (0x0200, "filter_next"),  # RB
@@ -1756,6 +1802,7 @@ class Launcher:
             # A=button 1, LB=button 5, RB=button 6, Start=button 8.
             mapping = (
                 (1 << 0, "launch"),      # A
+                (1 << 3, "toggle_installed"),  # Y
                 (1 << 4, "filter_next"), # LB
                 (1 << 5, "filter_next"), # RB
                 (1 << 7, "sort"),        # Start
@@ -1845,6 +1892,9 @@ class Launcher:
             games = list(GAMES)
         else:
             games = [g for g in GAMES if g["collection"] == mode]
+
+        if self.hide_uninstalled:
+            games = [g for g in games if self.install_status.get(g["name"], False)]
 
         sort_mode = self.sort_modes[self.sort_index]
         if sort_mode == "STORY ORDER":
@@ -2006,6 +2056,9 @@ class Launcher:
                 os.path.join(home, ".steam", "debian-installation"),
             ])
 
+        # Extra library folders the user added with GAME FOLDERS.
+        roots.extend(self.custom_library_dirs)
+
         # Add Steam roots found from the standard libraryfolders.vdf file.
         library_files = []
         for root in list(roots):
@@ -2059,6 +2112,10 @@ class Launcher:
         self.install_status = {}
         checked = {}
         for game in GAMES:
+            manual_dir = self.custom_game_dirs.get(game["name"])
+            if manual_dir and os.path.isdir(manual_dir):
+                self.install_status[game["name"]] = True
+                continue
             app_id = game.get("steam")
             if app_id is None:
                 self.install_status[game["name"]] = False
@@ -2066,6 +2123,319 @@ class Launcher:
             if app_id not in checked:
                 checked[app_id] = self._steam_app_installed(app_id)
             self.install_status[game["name"]] = checked[app_id]
+
+    # ------------------------------------------------------------
+    # SETTINGS: HIDE UNINSTALLED / GAME FOLDERS
+    # ------------------------------------------------------------
+
+    def _load_settings(self):
+        try:
+            with open(self._settings_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        self.hide_uninstalled = bool(data.get("hide_uninstalled", False))
+        libs = data.get("library_dirs", [])
+        if isinstance(libs, list):
+            self.custom_library_dirs = [str(p) for p in libs if isinstance(p, str) and p]
+        game_dirs = data.get("game_dirs", {})
+        if isinstance(game_dirs, dict):
+            known = {g["name"] for g in GAMES}
+            self.custom_game_dirs = {
+                str(k): str(v) for k, v in game_dirs.items()
+                if k in known and isinstance(v, str) and v
+            }
+
+    def _save_settings(self):
+        data = {
+            "hide_uninstalled": self.hide_uninstalled,
+            "library_dirs": self.custom_library_dirs,
+            "game_dirs": self.custom_game_dirs,
+        }
+        try:
+            with open(self._settings_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+        except OSError as error:
+            print("Could not save launcher settings:", error)
+
+    def _apply_game_list_change(self, keep_game=None):
+        """Rebuild the list after a filter/install change, keeping the
+        selected game selected when it is still visible."""
+        self.rebuild_games()
+        if keep_game is not None:
+            for index, game in enumerate(self.games):
+                if game["name"] == keep_game:
+                    self.selected = index
+                    break
+            else:
+                self.selected = 0
+        self.selected = max(0, min(self.selected, len(self.games) - 1))
+        if self.selected < self.scroll_offset:
+            self.scroll_offset = self.selected
+        elif self.selected >= self.scroll_offset + self.visible_rows:
+            self.scroll_offset = self.selected - self.visible_rows + 1
+        self.scroll_offset = max(0, min(self.scroll_offset, max(0, len(self.games) - self.visible_rows)))
+        self.mouse_selected_once = False
+        self.load_selected_background()
+        self.draw()
+
+    def toggle_hide_uninstalled(self, event=None):
+        current = self.current_game()
+        self.hide_uninstalled = not self.hide_uninstalled
+        self._save_settings()
+        self._apply_game_list_change(current["name"] if current else None)
+        return "break"
+
+    @staticmethod
+    def _resolve_steam_library(path):
+        """Return the Steam library root for a chosen folder, or None.
+
+        Accepts the library root itself, its steamapps folder, or any
+        folder inside it (e.g. steamapps/common/<game>).
+        """
+        current = os.path.normpath(os.path.abspath(os.path.expanduser(path)))
+        while True:
+            if os.path.basename(current).lower() == "steamapps":
+                return os.path.dirname(current)
+            for name in ("steamapps", "SteamApps"):
+                if os.path.isdir(os.path.join(current, name)):
+                    return current
+            parent = os.path.dirname(current)
+            if parent == current:
+                return None
+            current = parent
+
+    def _folder_dialog_entries(self):
+        entries = []
+        for path in self.custom_library_dirs:
+            status = "" if os.path.isdir(path) else "   (MISSING)"
+            entries.append(("library", path, f"STEAM LIBRARY   {path}{status}"))
+        for name, path in sorted(self.custom_game_dirs.items()):
+            status = "" if os.path.isdir(path) else "   (MISSING)"
+            entries.append(("game", name, f"{name}   {path}{status}"))
+        return entries
+
+    def open_game_folders(self, event=None):
+        """Window for adding/removing extra game installation folders."""
+        if self._folder_dialog is not None:
+            try:
+                self._folder_dialog.lift()
+                self._folder_dialog.focus_force()
+            except tk.TclError:
+                self._folder_dialog = None
+            return "break"
+
+        dialog = tk.Toplevel(self.root)
+        self._folder_dialog = dialog
+        dialog.title("GAME FOLDERS")
+        dialog.configure(bg=BLACK)
+        dialog.transient(self.root)
+        try:
+            dialog.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        dialog.geometry("820x420")
+        dialog.minsize(600, 320)
+        dialog.protocol("WM_DELETE_WINDOW", self._close_folder_dialog)
+
+        label_font = ("DejaVu Sans", 11, "bold")
+        body_font = ("DejaVu Sans", 10)
+
+        tk.Label(
+            dialog,
+            text="GAME INSTALLATION FOLDERS",
+            bg=BLACK, fg=BRIGHT_GREEN, font=("DejaVu Sans", 14, "bold"),
+        ).pack(anchor="w", padx=16, pady=(14, 2))
+        tk.Label(
+            dialog,
+            text=(
+                "Add a Steam library (or any folder inside one, e.g. steamapps/common/<game>) "
+                "to detect every game in it.\nA folder outside a Steam library is assigned to "
+                "a single game and marks it as installed."
+            ),
+            bg=BLACK, fg=LIGHT_GREY, font=body_font, justify="left",
+        ).pack(anchor="w", padx=16, pady=(0, 8))
+
+        list_frame = tk.Frame(dialog, bg=BLACK)
+        list_frame.pack(fill="both", expand=True, padx=16)
+        scrollbar = tk.Scrollbar(list_frame)
+        scrollbar.pack(side="right", fill="y")
+        listbox = tk.Listbox(
+            list_frame,
+            bg=DARK_GREY, fg=WHITE, font=body_font,
+            selectbackground=DARK_GREEN, selectforeground=BRIGHT_GREEN,
+            highlightthickness=1, highlightbackground=GREY, highlightcolor=BRIGHT_GREEN,
+            bd=0, activestyle="none",
+            yscrollcommand=scrollbar.set,
+        )
+        listbox.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=listbox.yview)
+        dialog._listbox = listbox
+
+        status = tk.Label(dialog, text="", bg=BLACK, fg=GREEN, font=body_font, anchor="w")
+        status.pack(fill="x", padx=16, pady=(6, 0))
+        dialog._status = status
+
+        buttons = tk.Frame(dialog, bg=BLACK)
+        buttons.pack(fill="x", padx=16, pady=12)
+
+        def make_button(text, command):
+            return tk.Button(
+                buttons, text=text, command=command,
+                bg=DARK_GREY, fg=BRIGHT_GREEN, activebackground=DARK_GREEN,
+                activeforeground=BRIGHT_GREEN, font=label_font,
+                relief="flat", bd=0, padx=14, pady=6, highlightthickness=1,
+                highlightbackground=GREY,
+            )
+
+        make_button("BROWSE / ADD FOLDER…", self._browse_game_folder).pack(side="left")
+        make_button("REMOVE SELECTED", self._remove_selected_folder).pack(side="left", padx=8)
+        make_button("RESCAN", self._rescan_installs).pack(side="left")
+        make_button("CLOSE", self._close_folder_dialog).pack(side="right")
+
+        dialog.bind("<Delete>", lambda e: self._remove_selected_folder())
+        self._refresh_folder_dialog()
+        dialog.update_idletasks()
+        dialog.focus_force()
+        return "break"
+
+    def _refresh_folder_dialog(self, message=None):
+        dialog = self._folder_dialog
+        if dialog is None:
+            return
+        listbox = dialog._listbox
+        listbox.delete(0, "end")
+        dialog._entries = self._folder_dialog_entries()
+        for _kind, _key, text in dialog._entries:
+            listbox.insert("end", text)
+        if not dialog._entries:
+            listbox.insert("end", "(no extra folders added — only Steam's own libraries are scanned)")
+        installed = sum(1 for g in GAMES if self.install_status.get(g["name"], False))
+        summary = f"{installed} OF {len(GAMES)} GAMES DETECTED AS INSTALLED"
+        dialog._status.config(text=(message + "   |   " + summary) if message else summary)
+
+    def _close_folder_dialog(self):
+        dialog = self._folder_dialog
+        self._folder_dialog = None
+        if dialog is not None:
+            try:
+                dialog.destroy()
+            except tk.TclError:
+                pass
+        try:
+            self.root.focus_force()
+            self.canvas.focus_set()
+        except tk.TclError:
+            pass
+
+    def _after_folder_change(self, message):
+        current = self.current_game()
+        self._save_settings()
+        self.refresh_install_status()
+        self._apply_game_list_change(current["name"] if current else None)
+        self._refresh_folder_dialog(message)
+
+    def _rescan_installs(self):
+        self._after_folder_change("RESCANNED")
+
+    def _browse_game_folder(self):
+        parent = self._folder_dialog or self.root
+        path = filedialog.askdirectory(
+            parent=parent,
+            title="SELECT A GAME INSTALLATION / STEAM LIBRARY FOLDER",
+            mustexist=True,
+        )
+        if not path:
+            return
+        path = os.path.normpath(path)
+
+        library = self._resolve_steam_library(path)
+        if library is not None:
+            key = os.path.normcase(library)
+            if any(os.path.normcase(os.path.normpath(p)) == key for p in self.custom_library_dirs):
+                self._refresh_folder_dialog("LIBRARY ALREADY ADDED")
+                return
+            self.custom_library_dirs.append(library)
+            self._after_folder_change("ADDED STEAM LIBRARY")
+            return
+
+        game_name = self._ask_game_for_folder(path)
+        if not game_name:
+            self._refresh_folder_dialog("NO GAME SELECTED — FOLDER NOT ADDED")
+            return
+        self.custom_game_dirs[game_name] = path
+        self._after_folder_change(f"ASSIGNED TO {game_name}")
+
+    def _ask_game_for_folder(self, path):
+        """Modal picker: which game is installed in this (non-Steam) folder?"""
+        parent = self._folder_dialog or self.root
+        picker = tk.Toplevel(parent)
+        picker.title("WHICH GAME IS IN THIS FOLDER?")
+        picker.configure(bg=BLACK)
+        picker.transient(parent)
+        try:
+            picker.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        tk.Label(
+            picker,
+            text="No Steam library was found for:\n" + path + "\n\nChoose the game installed in this folder:",
+            bg=BLACK, fg=LIGHT_GREY, font=("DejaVu Sans", 10), justify="left", wraplength=520,
+        ).pack(anchor="w", padx=14, pady=(12, 6))
+        listbox = tk.Listbox(
+            picker, height=len(GAMES), width=48, bg=DARK_GREY, fg=WHITE,
+            font=("DejaVu Sans", 10), selectbackground=DARK_GREEN,
+            selectforeground=BRIGHT_GREEN, bd=0, activestyle="none",
+            highlightthickness=1, highlightbackground=GREY,
+        )
+        for game in GAMES:
+            listbox.insert("end", game["name"])
+        listbox.pack(fill="both", expand=True, padx=14)
+        result = {"name": None}
+
+        def choose(_event=None):
+            sel = listbox.curselection()
+            if sel:
+                result["name"] = GAMES[sel[0]]["name"]
+            picker.destroy()
+            return "break"
+
+        row = tk.Frame(picker, bg=BLACK)
+        row.pack(fill="x", padx=14, pady=10)
+        for text, command in (("CANCEL", picker.destroy), ("ASSIGN", choose)):
+            tk.Button(
+                row, text=text, command=command, bg=DARK_GREY, fg=BRIGHT_GREEN,
+                activebackground=DARK_GREEN, activeforeground=BRIGHT_GREEN,
+                font=("DejaVu Sans", 10, "bold"), relief="flat", padx=12, pady=4,
+            ).pack(side="right", padx=(8, 0))
+        listbox.bind("<Double-Button-1>", choose)
+        listbox.bind("<Return>", choose)
+        listbox.selection_set(0)
+        listbox.focus_set()
+        try:
+            picker.grab_set()
+        except tk.TclError:
+            pass
+        picker.wait_window()
+        return result["name"]
+
+    def _remove_selected_folder(self):
+        dialog = self._folder_dialog
+        if dialog is None:
+            return
+        sel = dialog._listbox.curselection()
+        entries = getattr(dialog, "_entries", [])
+        if not sel or sel[0] >= len(entries):
+            self._refresh_folder_dialog("SELECT A FOLDER TO REMOVE")
+            return
+        kind, key, _text = entries[sel[0]]
+        if kind == "library":
+            self.custom_library_dirs = [p for p in self.custom_library_dirs if p != key]
+        else:
+            self.custom_game_dirs.pop(key, None)
+        self._after_folder_change("REMOVED")
 
     # ------------------------------------------------------------
     # IMAGE LOADING - TKINTER ONLY
@@ -2486,7 +2856,36 @@ class Launcher:
             True,
         )
 
+        # Option buttons (top right, above the artwork panel).
+        x1, y1, x2, y2 = HIDE_BUTTON_RECT
+        on = self.hide_uninstalled
+        self.rounded_panel(
+            x1, y1, x2, y2, PANEL_RADIUS,
+            DARK_GREEN if on else DARK_GREY,
+            BRIGHT_GREEN if on else GREY,
+            2 if on else 1,
+        )
+        self.text(
+            (x1 + x2) / 2, 94,
+            "HIDE UNINSTALLED: " + ("ON" if on else "OFF"),
+            BRIGHT_GREEN if on else LIGHT_GREY,
+            12, "center", True,
+        )
+
+        x1, y1, x2, y2 = FOLDERS_BUTTON_RECT
+        self.rounded_panel(x1, y1, x2, y2, PANEL_RADIUS, DARK_GREY, GREY, 1)
+        self.text((x1 + x2) / 2, 94, "GAME FOLDERS…", LIGHT_GREY, 12, "center", True)
+
     def draw_game_list(self):
+        if not self.games:
+            hint = self.hide_uninstalled
+            self.rounded_panel(30, 140, 730, 214 if hint else 182, PANEL_RADIUS, DARK_GREY, GREY, 1)
+            message = "NO INSTALLED GAMES FOUND" if hint else "NO GAMES"
+            self.text(380, 161, message, LIGHT_GREY, 14, "center", True)
+            if hint:
+                self.text(380, 192, "PRESS H TO SHOW ALL, OR CTRL+O TO ADD GAME FOLDERS",
+                          GREEN, 11, "center")
+            return
         start = self.scroll_offset
         end = min(len(self.games), start + self.visible_rows)
 
@@ -2700,9 +3099,9 @@ class Launcher:
         self.canvas.create_rectangle(x1, y1, x2, y2, fill=BLACK, outline="", tags="ui")
         self.line(0, 635, BASE_WIDTH, 635, BLACK, 2)
         if self.input_mode == "CONTROLLER":
-            controls = "D-PAD UP/DOWN: SELECT   D-PAD LEFT/RIGHT: FILTER   A: LAUNCH   LB/RB: FILTER   START: SORT"
+            controls = "D-PAD UP/DOWN: SELECT   D-PAD LEFT/RIGHT: FILTER   A: LAUNCH   LB/RB: FILTER   START: SORT   Y: HIDE UNINSTALLED"
         else:
-            controls = "UP/DOWN: SELECT   LEFT/RIGHT: FILTER   ENTER/SPACE/X: LAUNCH   TAB: SORT   F11: FULLSCREEN   ESC: EXIT"
+            controls = "UP/DOWN: SELECT   LEFT/RIGHT: FILTER   ENTER/SPACE/X: LAUNCH   TAB: SORT   H: HIDE UNINSTALLED   CTRL+O: GAME FOLDERS"
         self.text(
             BASE_WIDTH / 2,
             653,
@@ -2810,6 +3209,15 @@ class Launcher:
         # Sort also consumes its click.
         if 470 <= x <= 730 and 78 <= y <= 110:
             self.cycle_sort()
+            return
+
+        x1, y1, x2, y2 = HIDE_BUTTON_RECT
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            self.toggle_hide_uninstalled()
+            return
+        x1, y1, x2, y2 = FOLDERS_BUTTON_RECT
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            self.open_game_folders()
             return
 
         start = self.scroll_offset

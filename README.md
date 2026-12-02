@@ -21,6 +21,22 @@ The launcher gives you several ways to organise and filter the games, including:
 - Navigate using either a **keyboard or controller**
 - Import different controller mappings
 - Display the required keyboard/controller buttons at the bottom of the launcher
+- **Hide uninstalled games** (`H`, controller `Y`/`Triangle`, or the *HIDE UNINSTALLED* button)
+- **Browse for game installation folders** (`Ctrl+O`/`F2`, or the *GAME FOLDERS…* button)
+
+### Game folders
+
+The launcher detects installs from Steam's own libraries automatically. If a game
+isn't picked up (for example a library on a drive Steam hasn't registered, or a
+Proton/Wine prefix elsewhere), open **GAME FOLDERS…** and browse to:
+
+- a Steam library folder, its `steamapps` folder, or any folder inside it
+  (e.g. `steamapps/common/<game>`) — every game in that library is detected; or
+- any other folder — you'll be asked which game it contains, and that game is
+  marked as installed.
+
+Folders can be removed again from the same window. These options are saved to
+`launcher_settings.json` beside the launcher.
 
 The launcher has currently been tested with:
 

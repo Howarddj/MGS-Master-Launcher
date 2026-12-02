@@ -19,7 +19,7 @@ SOURCE = str(ROOT / "MGS_Master_Launcher.py")
 # EXEs with no version info look more suspicious to some antivirus heuristics.
 # Change AUTHOR to your name or handle before building.
 AUTHOR = "Unofficial fan project"
-VERSION = "1.0.0.0"
+VERSION = "1.1.0.0"
 
 
 def write_version_file(exe_name, description):
@@ -86,6 +86,10 @@ a = Analysis(
         "pygame.event",
         "pygame._sdl2",
         "pygame._sdl2.controller",
+        # Pillow's Tk bridge is loaded lazily, so PyInstaller misses it.
+        "PIL._tkinter_finder",
+        "PIL._imagingtk",
+        "PIL.ImageTk",
     ],
     hookspath=[],
     hooksconfig={},

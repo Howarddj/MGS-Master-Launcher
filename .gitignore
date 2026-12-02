@@ -1,0 +1,6 @@
+MGS_Launcher_and_Mapper/build/
+MGS_Launcher_and_Mapper/dist/
+MGS_Launcher_and_Mapper/.buildenv/
+MGS_Launcher_and_Mapper/version_info_*.txt
+MGS_Launcher_and_Mapper/launcher_settings.json
+__pycache__/
