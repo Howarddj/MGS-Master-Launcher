@@ -26,14 +26,20 @@ The launcher gives you several ways to organise and filter the games, including:
 
 ### Game folders
 
-The launcher detects installs from Steam's own libraries automatically. If a game
-isn't picked up (for example a library on a drive Steam hasn't registered, or a
-Proton/Wine prefix elsewhere), open **GAME FOLDERS…** and browse to:
+The launcher detects installs from Steam's own libraries automatically. To find
+games anywhere else, open **GAME FOLDERS…** and click **SCAN FOLDER…**. Pick a
+drive, your games folder or a Wine/Proton prefix: the launcher searches it and
+**every sub folder** for:
 
-- a Steam library folder, its `steamapps` folder, or any folder inside it
-  (e.g. `steamapps/common/<game>`) — every game in that library is detected; or
-- any other folder — you'll be asked which game it contains, and that game is
-  marked as installed.
+- Metal Gear game executables (e.g. `METAL GEAR SOLID2.exe`, `mgs4.exe`,
+  `mgsvtpp.exe`) — each game found is marked installed; and
+- Steam libraries (folders containing `steamapps`) — added so every game in
+  them is detected.
+
+Copies Steam already has installed keep launching through Steam. Copies Steam
+doesn't know about are started from their own executable (through `wine` on
+Linux). Symlinks aren't followed, and the scan can be cancelled. If nothing is
+found you can assign the folder to a game by hand.
 
 Folders can be removed again from the same window. These options are saved to
 `launcher_settings.json` beside the launcher.

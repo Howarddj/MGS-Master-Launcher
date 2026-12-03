@@ -94,6 +94,7 @@ jobs:
           name: MGS Master Launcher ${{ steps.ver.outputs.tag }}
           body: |
             - Hide uninstalled games (H / controller Y / button)
-            - Game Folders window to browse for Steam libraries or game install folders (Ctrl+O / F2 / button)
+            - Game Folders window (Ctrl+O / F2 / button) with SCAN FOLDER: searches a folder and all sub folders for Metal Gear games and Steam libraries
+            - Games found outside Steam launch from their own executable (Wine on Linux)
             - Fix: frozen build now bundles Pillow's Tk bridge
           files: packages/*

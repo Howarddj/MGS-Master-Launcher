@@ -236,6 +236,30 @@ GAMES = [
     },
 ]
 
+# Executables that identify each game's install folder when scanning.
+# Names come from the Master Collection versions on Steam (as used by the
+# MGSHDFix / MGSM2Fix community fixes) and the MGSV PC releases.
+# Matching is case-insensitive. MG and MG2 share one executable.
+GAME_EXECUTABLES = {
+    "METAL GEAR": ["METAL GEAR.exe"],
+    "METAL GEAR 2: SOLID SNAKE": ["METAL GEAR.exe"],
+    "METAL GEAR SOLID": ["METAL GEAR SOLID.exe"],
+    "METAL GEAR SOLID 2": ["METAL GEAR SOLID2.exe"],
+    "METAL GEAR SOLID 3": ["METAL GEAR SOLID3.exe"],
+    "METAL GEAR SOLID: PEACE WALKER": ["METAL GEAR SOLID PEACE WALKER.exe"],
+    "METAL GEAR SOLID 4": ["mgs4.exe"],
+    "METAL GEAR: GHOST BABEL": ["MGS MC2 Bonus Content.exe"],
+    "METAL GEAR SOLID V: GROUND ZEROES": ["MgsGroundZeroes.exe"],
+    "METAL GEAR SOLID V: THE PHANTOM PAIN": ["mgsvtpp.exe"],
+}
+
+# Folder names never worth descending into while scanning.
+SCAN_SKIP_DIRS = {
+    "$recycle.bin", "system volume information", "windows", "winsxs",
+    "node_modules", ".git", ".svn", ".cache", "__pycache__",
+    "proc", "sys", "dev", "run", "shadercache",
+}
+
 STORY_ORDER = [
     "METAL GEAR SOLID 3",
     "METAL GEAR SOLID: PEACE WALKER",
@@ -334,6 +358,8 @@ class Launcher:
         # Manually assigned per-game installation folders: {game name: path}.
         self.custom_game_dirs = {}
         self._folder_dialog = None
+        self._scan_state = None
+        self.steam_installed = {}
         self._load_settings()
 
         self._linux_input_devices = []
@@ -1974,7 +2000,18 @@ class Launcher:
 
     def launch_selected(self):
         game = self.current_game()
-        if not game or not game["steam"]:
+        if not game:
+            return
+
+        # A copy found by the folder scan that Steam doesn't have installed
+        # is started from its own executable.
+        if not self.steam_installed.get(game["name"], False):
+            exe = self._game_executable(game["name"])
+            if exe and self._launch_executable(exe):
+                self.close_launcher()
+                return
+
+        if not game["steam"]:
             print("This game does not have a standalone Steam launch ID.")
             return
 
@@ -2110,19 +2147,60 @@ class Launcher:
     def refresh_install_status(self):
         """Detect which listed Steam apps are installed on this machine."""
         self.install_status = {}
+        # Installed according to Steam's own manifests (launch via Steam).
+        self.steam_installed = {}
         checked = {}
         for game in GAMES:
-            manual_dir = self.custom_game_dirs.get(game["name"])
-            if manual_dir and os.path.isdir(manual_dir):
-                self.install_status[game["name"]] = True
-                continue
             app_id = game.get("steam")
-            if app_id is None:
-                self.install_status[game["name"]] = False
-                continue
-            if app_id not in checked:
-                checked[app_id] = self._steam_app_installed(app_id)
-            self.install_status[game["name"]] = checked[app_id]
+            on_steam = False
+            if app_id is not None:
+                if app_id not in checked:
+                    checked[app_id] = self._steam_app_installed(app_id)
+                on_steam = checked[app_id]
+            self.steam_installed[game["name"]] = on_steam
+            manual_dir = self.custom_game_dirs.get(game["name"])
+            self.install_status[game["name"]] = on_steam or bool(
+                manual_dir and os.path.isdir(manual_dir)
+            )
+
+    def _game_executable(self, game_name):
+        """Path of the game's executable inside its assigned folder, if any."""
+        folder = self.custom_game_dirs.get(game_name)
+        if not folder or not os.path.isdir(folder):
+            return None
+        wanted = {n.lower() for n in GAME_EXECUTABLES.get(game_name, [])}
+        try:
+            for entry in os.listdir(folder):
+                if entry.lower() in wanted:
+                    path = os.path.join(folder, entry)
+                    if os.path.isfile(path):
+                        return path
+        except OSError:
+            pass
+        return None
+
+    def _launch_executable(self, exe):
+        """Start a game executable directly (for copies Steam doesn't know)."""
+        folder = os.path.dirname(exe)
+        if os.name == "nt":
+            command = [exe]
+        else:
+            # Linux: run the Windows build through Wine/Proton's wine if present.
+            runner = shutil.which("wine") or shutil.which("wine64")
+            if not runner:
+                return False
+            command = [runner, exe]
+        try:
+            subprocess.Popen(
+                command,
+                cwd=folder,
+                start_new_session=(os.name != "nt"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except OSError:
+            return False
 
     # ------------------------------------------------------------
     # SETTINGS: HIDE UNINSTALLED / GAME FOLDERS
@@ -2251,9 +2329,10 @@ class Launcher:
         tk.Label(
             dialog,
             text=(
-                "Add a Steam library (or any folder inside one, e.g. steamapps/common/<game>) "
-                "to detect every game in it.\nA folder outside a Steam library is assigned to "
-                "a single game and marks it as installed."
+                "SCAN FOLDER searches the chosen folder and all of its sub folders for Metal Gear "
+                "games\n(by their executables) and for Steam libraries. Pick a whole drive or your "
+                "games folder.\nGames Steam doesn't know about are started from their own .exe "
+                "(through Wine on Linux)."
             ),
             bg=BLACK, fg=LIGHT_GREY, font=body_font, justify="left",
         ).pack(anchor="w", padx=16, pady=(0, 8))
@@ -2290,13 +2369,21 @@ class Launcher:
                 highlightbackground=GREY,
             )
 
-        make_button("BROWSE / ADD FOLDER…", self._browse_game_folder).pack(side="left")
-        make_button("REMOVE SELECTED", self._remove_selected_folder).pack(side="left", padx=8)
-        make_button("RESCAN", self._rescan_installs).pack(side="left")
+        scan = make_button("SCAN FOLDER…", self._browse_game_folder)
+        scan.pack(side="left")
+        remove = make_button("REMOVE SELECTED", self._remove_selected_folder)
+        remove.pack(side="left", padx=8)
+        rescan = make_button("RESCAN", self._rescan_installs)
+        rescan.pack(side="left")
         make_button("CLOSE", self._close_folder_dialog).pack(side="right")
+        dialog._idle_buttons = [scan, remove, rescan]
+        # Shown only while a scan is running.
+        dialog._cancel_button = make_button("CANCEL SCAN", self._cancel_scan)
 
         dialog.bind("<Delete>", lambda e: self._remove_selected_folder())
         self._refresh_folder_dialog()
+        if getattr(self, "_scan_state", None) is not None:
+            self._set_folder_dialog_busy(True)
         dialog.update_idletasks()
         dialog.focus_force()
         return "break"
@@ -2313,7 +2400,7 @@ class Launcher:
         if not dialog._entries:
             listbox.insert("end", "(no extra folders added — only Steam's own libraries are scanned)")
         installed = sum(1 for g in GAMES if self.install_status.get(g["name"], False))
-        summary = f"{installed} OF {len(GAMES)} GAMES DETECTED AS INSTALLED"
+        summary = f"{installed}/{len(GAMES)} INSTALLED"
         dialog._status.config(text=(message + "   |   " + summary) if message else summary)
 
     def _close_folder_dialog(self):
@@ -2341,26 +2428,166 @@ class Launcher:
         self._after_folder_change("RESCANNED")
 
     def _browse_game_folder(self):
+        if getattr(self, "_scan_state", None) is not None:
+            return
         parent = self._folder_dialog or self.root
         path = filedialog.askdirectory(
             parent=parent,
-            title="SELECT A GAME INSTALLATION / STEAM LIBRARY FOLDER",
+            title="SELECT A FOLDER TO SCAN FOR METAL GEAR GAMES",
             mustexist=True,
         )
         if not path:
             return
-        path = os.path.normpath(path)
+        self._start_scan(os.path.normpath(path))
 
-        library = self._resolve_steam_library(path)
-        if library is not None:
-            key = os.path.normcase(library)
-            if any(os.path.normcase(os.path.normpath(p)) == key for p in self.custom_library_dirs):
-                self._refresh_folder_dialog("LIBRARY ALREADY ADDED")
-                return
-            self.custom_library_dirs.append(library)
-            self._after_folder_change("ADDED STEAM LIBRARY")
+    @staticmethod
+    def _scan_worker(root, state):
+        """Walk root and every sub folder (runs on a background thread).
+
+        Records Steam libraries (folders holding "steamapps") and folders
+        holding a known game executable. Never touches Tk.
+        """
+        exe_to_games = {}
+        for name, exes in GAME_EXECUTABLES.items():
+            for exe in exes:
+                exe_to_games.setdefault(exe.lower(), []).append(name)
+
+        ancestor = Launcher._resolve_steam_library(root)
+        if ancestor is not None:
+            state["libraries"].append(ancestor)
+
+        def on_error(_error):
+            state["errors"] += 1
+
+        # followlinks=False: Wine prefixes link drive letters back to "/".
+        for dirpath, dirnames, filenames in os.walk(root, onerror=on_error):
+            if state["cancel"]:
+                break
+            state["folders"] += 1
+            state["current"] = dirpath
+
+            for d in dirnames:
+                if d.lower() == "steamapps":
+                    state["libraries"].append(dirpath)
+                    break
+
+            for filename in filenames:
+                for game_name in exe_to_games.get(filename.lower(), ()):
+                    state["found"].setdefault(game_name, []).append(dirpath)
+
+            dirnames[:] = [d for d in dirnames if d.lower() not in SCAN_SKIP_DIRS]
+        state["done"] = True
+
+    def _start_scan(self, root):
+        state = {
+            "root": root, "cancel": False, "done": False,
+            "folders": 0, "errors": 0, "current": root,
+            "libraries": [], "found": {},
+        }
+        self._scan_state = state
+        self._set_folder_dialog_busy(True)
+        threading.Thread(target=self._scan_worker, args=(root, state), daemon=True).start()
+        self.root.after(150, self._poll_scan)
+
+    def _cancel_scan(self):
+        state = getattr(self, "_scan_state", None)
+        if state is not None:
+            state["cancel"] = True
+
+    def _set_folder_dialog_busy(self, busy):
+        dialog = self._folder_dialog
+        if dialog is None:
+            return
+        for button in getattr(dialog, "_idle_buttons", []):
+            button.config(state="disabled" if busy else "normal")
+        cancel = getattr(dialog, "_cancel_button", None)
+        if cancel is not None:
+            if busy:
+                cancel.pack(side="right", padx=(0, 8))
+            else:
+                cancel.pack_forget()
+
+    def _poll_scan(self):
+        state = getattr(self, "_scan_state", None)
+        if state is None:
+            return
+        if not state["done"]:
+            if self._folder_dialog is not None:
+                current = state["current"]
+                if len(current) > 70:
+                    current = "…" + current[-69:]
+                self._folder_dialog._status.config(
+                    text=f"SCANNING… {state['folders']} FOLDERS   {current}"
+                )
+            self.root.after(150, self._poll_scan)
+            return
+        self._scan_state = None
+        self._set_folder_dialog_busy(False)
+        self._finish_scan(state)
+
+    def _finish_scan(self, state):
+        def norm(p):
+            return os.path.normcase(os.path.normpath(p))
+
+        known_libs = {norm(p) for p in self.custom_library_dirs}
+        steam_roots = {norm(p) for p in self._steam_roots()}
+        added_libs = 0
+        for lib in state["libraries"]:
+            key = norm(lib)
+            if key in known_libs or key in steam_roots:
+                continue
+            known_libs.add(key)
+            self.custom_library_dirs.append(lib)
+            added_libs += 1
+
+        # Re-check Steam first so copies inside a Steam library launch
+        # through Steam rather than from their executable.
+        self.refresh_install_status()
+        assigned = []
+        for game in GAMES:
+            name = game["name"]
+            folders = state["found"].get(name)
+            if not folders:
+                continue
+            current = self.custom_game_dirs.get(name)
+            if current and os.path.isdir(current):
+                continue  # keep the folder the user already has
+            if self.steam_installed.get(name):
+                continue  # Steam already knows this one
+            self.custom_game_dirs[name] = sorted(folders, key=len)[0]
+            assigned.append(name)
+
+        found_names = [g["name"] for g in GAMES if g["name"] in state["found"]]
+        if state["cancel"]:
+            prefix = "SCAN CANCELLED"
+        else:
+            prefix = f"SCANNED {state['folders']} FOLDERS"
+
+        if not found_names and not added_libs:
+            self._after_folder_change(prefix + " — NO GAMES FOUND")
+            if not state["cancel"]:
+                self._offer_manual_assign(state["root"])
             return
 
+        parts = [prefix]
+        if found_names:
+            parts.append(
+                f"{len(found_names)} GAME" + ("S" if len(found_names) != 1 else "")
+                + f" FOUND ({len(assigned)} NEW)"
+            )
+        if added_libs:
+            parts.append(f"{added_libs} STEAM LIBRAR" + ("IES" if added_libs != 1 else "Y") + " ADDED")
+        self._after_folder_change(" — ".join(parts))
+
+    def _offer_manual_assign(self, path):
+        parent = self._folder_dialog or self.root
+        if not messagebox.askyesno(
+            "NO GAMES FOUND",
+            "No Metal Gear games were found in:\n" + path +
+            "\n\nAssign this folder to a game manually?",
+            parent=parent,
+        ):
+            return
         game_name = self._ask_game_for_folder(path)
         if not game_name:
             self._refresh_folder_dialog("NO GAME SELECTED — FOLDER NOT ADDED")
