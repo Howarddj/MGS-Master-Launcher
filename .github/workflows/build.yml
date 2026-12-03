@@ -63,10 +63,37 @@ jobs:
             MGS_Launcher_and_Mapper/dist/*.zip
             MGS_Launcher_and_Mapper/dist/*.tar.gz
 
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            v=$(grep -oP '^VERSION = "\K[0-9]+\.[0-9]+\.[0-9]+' MGS_Launcher_and_Mapper/MGS_Master_Launcher.spec)
+            echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+
+      # Creates the tag on GitHub's side, so no tag push is needed.
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            MGS_Launcher_and_Mapper/dist/*.zip
-            MGS_Launcher_and_Mapper/dist/*.tar.gz
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: MGS Master Launcher ${{ steps.ver.outputs.tag }}
+          body: |
+            - Hide uninstalled games (H / controller Y / button)
+            - Game Folders window to browse for Steam libraries or game install folders (Ctrl+O / F2 / button)
+            - Fix: frozen build now bundles Pillow's Tk bridge
+          files: packages/*
