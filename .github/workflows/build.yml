@@ -93,8 +93,8 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: MGS Master Launcher ${{ steps.ver.outputs.tag }}
           body: |
+            - Game Folders is now a page inside the launcher (same background, artwork and theme), with a built-in folder browser - no pop-up windows - and full keyboard / mouse / controller support
+            - Scan a folder and all sub folders for Metal Gear games and Steam libraries; games outside Steam launch from their own executable (Wine on Linux)
             - Hide uninstalled games (H / controller Y / button)
-            - Game Folders window (Ctrl+O / F2 / button) with SCAN FOLDER: searches a folder and all sub folders for Metal Gear games and Steam libraries
-            - Games found outside Steam launch from their own executable (Wine on Linux)
-            - Fix: frozen build now bundles Pillow's Tk bridge
+            - Fix: Metal Gear and Metal Gear 2 now use their own Steam app (2131680) for install detection and launching
           files: packages/*

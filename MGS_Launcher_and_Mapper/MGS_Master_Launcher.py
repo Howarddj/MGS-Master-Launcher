@@ -115,7 +115,7 @@ INFO_BG = "#080B0B"
 GAMES = [
     {
         "name": "METAL GEAR",
-        "steam": "2131630",
+        "steam": "2131680",
         "image": "metal_gear.png",
         "collection": "VOL.1",
         "story": 5,
@@ -127,7 +127,7 @@ GAMES = [
     },
     {
         "name": "METAL GEAR 2: SOLID SNAKE",
-        "steam": "2131630",
+        "steam": "2131680",
         "image": "metal_gear_2.png",
         "collection": "VOL.1",
         "story": 6,
@@ -357,7 +357,11 @@ class Launcher:
         self.custom_library_dirs = []
         # Manually assigned per-game installation folders: {game name: path}.
         self.custom_game_dirs = {}
-        self._folder_dialog = None
+        # "games" (main list) or "folders" (Game Folders page).
+        self.page = "games"
+        self.fp = None
+        self.last_browse_dir = None
+        self._fit_fonts = {}
         self._scan_state = None
         self.steam_installed = {}
         self._load_settings()
@@ -445,6 +449,9 @@ class Launcher:
         self.canvas.bind("<Configure>", self.on_resize)
         self.canvas.bind("<Motion>", self.mouse_move)
         self.canvas.bind("<Button-1>", self.mouse_click)
+        self.canvas.bind("<MouseWheel>", self.mouse_wheel)
+        self.canvas.bind("<Button-4>", self.mouse_wheel)
+        self.canvas.bind("<Button-5>", self.mouse_wheel)
 
         self.root.after(BACKGROUND_UPDATE_MS, self.animate_background)
         self.root.focus_force()
@@ -477,6 +484,10 @@ class Launcher:
         bind_target("<Control-o>", self.open_game_folders)
         bind_target("<Control-O>", self.open_game_folders)
         bind_target("<F2>", self.open_game_folders)
+        bind_target("<BackSpace>", lambda e: self._keyboard_action("up_folder", None))
+        bind_target("<Delete>", lambda e: self._keyboard_action("delete", None))
+        bind_target("<KeyPress-s>", lambda e: self._keyboard_action("scan", None) if self.page == "folders" else None)
+        bind_target("<KeyPress-S>", lambda e: self._keyboard_action("scan", None) if self.page == "folders" else None)
 
         for number in range(1, 5):
             bind_target(
@@ -891,20 +902,24 @@ class Launcher:
 
     def close_launcher(self, event=None):
         """Close the launcher completely when ESC is pressed."""
-        if event is not None and self._folder_dialog is not None:
-            # ESC inside the game-folder window only closes that window.
-            self._close_folder_dialog()
+        if event is not None and self.page == "folders":
+            # ESC on the Game Folders page goes back one step.
+            self._fp_back()
             return "break"
         self.close_input_devices()
         self.root.destroy()
 
-    def _keyboard_action(self, _action, callback, *args):
-        # bind_all also fires inside the game-folder window; don't drive
-        # the launcher list from there.
-        if self._folder_dialog is not None:
-            return
+    def _keyboard_action(self, action, callback, *args):
         self.input_mode = "KEYBOARD"
         self.last_input_time = time.monotonic()
+        if self.page == "folders":
+            page_actions = {"sort": "switch", "toggle_installed": None, "filter": None}
+            action = page_actions.get(action, action)
+            if action:
+                self._fp_input(action)
+            return
+        if action in ("back", "delete", "up_folder"):
+            return
         callback(*args)
 
     def _init_controller_input(self):
@@ -1554,7 +1569,14 @@ class Launcher:
         self.last_input_time = time.monotonic()
 
     def _controller_action(self, action):
-        if self._folder_dialog is not None:
+        if self.page == "folders":
+            page_actions = {
+                "up": "up", "down": "down", "left": "left", "right": "right",
+                "launch": "launch", "close": "back", "filter_prev": "up_folder",
+                "filter_next": "switch", "sort": "scan",
+            }
+            if action in page_actions:
+                self._fp_input(page_actions[action])
             return
         if action == "up":
             self.move_selection(-1)
@@ -2215,6 +2237,8 @@ class Launcher:
         if not isinstance(data, dict):
             return
         self.hide_uninstalled = bool(data.get("hide_uninstalled", False))
+        last = data.get("last_browse_dir")
+        self.last_browse_dir = last if isinstance(last, str) and last else None
         libs = data.get("library_dirs", [])
         if isinstance(libs, list):
             self.custom_library_dirs = [str(p) for p in libs if isinstance(p, str) and p]
@@ -2231,6 +2255,7 @@ class Launcher:
             "hide_uninstalled": self.hide_uninstalled,
             "library_dirs": self.custom_library_dirs,
             "game_dirs": self.custom_game_dirs,
+            "last_browse_dir": self.last_browse_dir,
         }
         try:
             with open(self._settings_file, "w", encoding="utf-8") as f:
@@ -2285,160 +2310,578 @@ class Launcher:
                 return None
             current = parent
 
-    def _folder_dialog_entries(self):
+    # ------------------------------------------------------------
+    # GAME FOLDERS PAGE
+    # Drawn on the main canvas like the game list, so it shares the
+    # background, artwork, panels and controls of the rest of the app.
+    # ------------------------------------------------------------
+
+    FP_ROWS = 6
+
+    def _folder_entries(self):
         entries = []
         for path in self.custom_library_dirs:
-            status = "" if os.path.isdir(path) else "   (MISSING)"
-            entries.append(("library", path, f"STEAM LIBRARY   {path}{status}"))
-        for name, path in sorted(self.custom_game_dirs.items()):
-            status = "" if os.path.isdir(path) else "   (MISSING)"
-            entries.append(("game", name, f"{name}   {path}{status}"))
+            entries.append({"kind": "library", "key": path, "label": "STEAM LIBRARY",
+                            "path": path, "ok": os.path.isdir(path), "game": None})
+        for game in GAMES:
+            path = self.custom_game_dirs.get(game["name"])
+            if path:
+                entries.append({"kind": "game", "key": game["name"], "label": game["name"],
+                                "path": path, "ok": os.path.isdir(path), "game": game})
         return entries
 
     def open_game_folders(self, event=None):
-        """Window for adding/removing extra game installation folders."""
-        if self._folder_dialog is not None:
-            try:
-                self._folder_dialog.lift()
-                self._folder_dialog.focus_force()
-            except tk.TclError:
-                self._folder_dialog = None
+        if self.page == "folders":
+            self._fp_back()
             return "break"
-
-        dialog = tk.Toplevel(self.root)
-        self._folder_dialog = dialog
-        dialog.title("GAME FOLDERS")
-        dialog.configure(bg=BLACK)
-        dialog.transient(self.root)
-        try:
-            dialog.attributes("-topmost", True)
-        except tk.TclError:
-            pass
-        dialog.geometry("820x420")
-        dialog.minsize(600, 320)
-        dialog.protocol("WM_DELETE_WINDOW", self._close_folder_dialog)
-
-        label_font = ("DejaVu Sans", 11, "bold")
-        body_font = ("DejaVu Sans", 10)
-
-        tk.Label(
-            dialog,
-            text="GAME INSTALLATION FOLDERS",
-            bg=BLACK, fg=BRIGHT_GREEN, font=("DejaVu Sans", 14, "bold"),
-        ).pack(anchor="w", padx=16, pady=(14, 2))
-        tk.Label(
-            dialog,
-            text=(
-                "SCAN FOLDER searches the chosen folder and all of its sub folders for Metal Gear "
-                "games\n(by their executables) and for Steam libraries. Pick a whole drive or your "
-                "games folder.\nGames Steam doesn't know about are started from their own .exe "
-                "(through Wine on Linux)."
-            ),
-            bg=BLACK, fg=LIGHT_GREY, font=body_font, justify="left",
-        ).pack(anchor="w", padx=16, pady=(0, 8))
-
-        list_frame = tk.Frame(dialog, bg=BLACK)
-        list_frame.pack(fill="both", expand=True, padx=16)
-        scrollbar = tk.Scrollbar(list_frame)
-        scrollbar.pack(side="right", fill="y")
-        listbox = tk.Listbox(
-            list_frame,
-            bg=DARK_GREY, fg=WHITE, font=body_font,
-            selectbackground=DARK_GREEN, selectforeground=BRIGHT_GREEN,
-            highlightthickness=1, highlightbackground=GREY, highlightcolor=BRIGHT_GREEN,
-            bd=0, activestyle="none",
-            yscrollcommand=scrollbar.set,
-        )
-        listbox.pack(side="left", fill="both", expand=True)
-        scrollbar.config(command=listbox.yview)
-        dialog._listbox = listbox
-
-        status = tk.Label(dialog, text="", bg=BLACK, fg=GREEN, font=body_font, anchor="w")
-        status.pack(fill="x", padx=16, pady=(6, 0))
-        dialog._status = status
-
-        buttons = tk.Frame(dialog, bg=BLACK)
-        buttons.pack(fill="x", padx=16, pady=12)
-
-        def make_button(text, command):
-            return tk.Button(
-                buttons, text=text, command=command,
-                bg=DARK_GREY, fg=BRIGHT_GREEN, activebackground=DARK_GREEN,
-                activeforeground=BRIGHT_GREEN, font=label_font,
-                relief="flat", bd=0, padx=14, pady=6, highlightthickness=1,
-                highlightbackground=GREY,
-            )
-
-        scan = make_button("SCAN FOLDER…", self._browse_game_folder)
-        scan.pack(side="left")
-        remove = make_button("REMOVE SELECTED", self._remove_selected_folder)
-        remove.pack(side="left", padx=8)
-        rescan = make_button("RESCAN", self._rescan_installs)
-        rescan.pack(side="left")
-        make_button("CLOSE", self._close_folder_dialog).pack(side="right")
-        dialog._idle_buttons = [scan, remove, rescan]
-        # Shown only while a scan is running.
-        dialog._cancel_button = make_button("CANCEL SCAN", self._cancel_scan)
-
-        dialog.bind("<Delete>", lambda e: self._remove_selected_folder())
-        self._refresh_folder_dialog()
-        if getattr(self, "_scan_state", None) is not None:
-            self._set_folder_dialog_busy(True)
-        dialog.update_idletasks()
-        dialog.focus_force()
+        self.page = "folders"
+        self.hover_index = None
+        mode = "scan" if self._scan_state is not None else "list"
+        self.fp = {
+            "mode": mode, "focus": "buttons", "sel": 0, "scroll": 0, "btn": 0,
+            "hover": None, "message": "", "items": [],
+            "browse_path": None, "assign_path": None,
+        }
+        self._fp_reload_items()
+        self.draw()
         return "break"
 
-    def _refresh_folder_dialog(self, message=None):
-        dialog = self._folder_dialog
-        if dialog is None:
-            return
-        listbox = dialog._listbox
-        listbox.delete(0, "end")
-        dialog._entries = self._folder_dialog_entries()
-        for _kind, _key, text in dialog._entries:
-            listbox.insert("end", text)
-        if not dialog._entries:
-            listbox.insert("end", "(no extra folders added — only Steam's own libraries are scanned)")
-        installed = sum(1 for g in GAMES if self.install_status.get(g["name"], False))
-        summary = f"{installed}/{len(GAMES)} INSTALLED"
-        dialog._status.config(text=(message + "   |   " + summary) if message else summary)
+    def close_game_folders(self):
+        if self._scan_state is not None:
+            self._cancel_scan()
+        self.page = "games"
+        self.fp = None
+        self.draw()
 
-    def _close_folder_dialog(self):
-        dialog = self._folder_dialog
-        self._folder_dialog = None
-        if dialog is not None:
+    def _fp_set_mode(self, mode, focus=None, message=None):
+        fp = self.fp
+        fp["mode"] = mode
+        fp["sel"] = 0
+        fp["scroll"] = 0
+        fp["btn"] = 0
+        fp["hover"] = None
+        if focus:
+            fp["focus"] = focus
+        if message is not None:
+            fp["message"] = message
+        self._fp_reload_items()
+        self.request_draw()
+
+    # ---------- list contents ----------
+
+    @staticmethod
+    def _drive_roots():
+        if hasattr(os, "listdrives"):
             try:
-                dialog.destroy()
-            except tk.TclError:
+                return list(os.listdrives())
+            except OSError:
                 pass
-        try:
-            self.root.focus_force()
-            self.canvas.focus_set()
-        except tk.TclError:
-            pass
+        return [f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{c}:\\")]
+
+    @staticmethod
+    def _parent_dir(path):
+        if not path:
+            return None
+        parent = os.path.dirname(os.path.normpath(path))
+        if os.path.normcase(parent) == os.path.normcase(os.path.normpath(path)):
+            # At a filesystem root: Windows goes up to the drive list.
+            return "" if os.name == "nt" else None
+        return parent
+
+    def _fp_reload_items(self):
+        fp = self.fp
+        mode = fp["mode"]
+        items = []
+        if mode == "list":
+            for entry in self._folder_entries():
+                items.append(entry)
+        elif mode == "browse":
+            path = fp["browse_path"]
+            parent = self._parent_dir(path)
+            if parent is not None:
+                items.append({"label": "▲  PARENT FOLDER", "path": parent, "up": True})
+            if path == "":
+                for drive in self._drive_roots():
+                    items.append({"label": drive, "path": drive})
+            else:
+                names = []
+                try:
+                    with os.scandir(path) as it:
+                        for entry in it:
+                            try:
+                                if entry.is_dir():
+                                    names.append(entry.name)
+                            except OSError:
+                                continue
+                except OSError as error:
+                    fp["message"] = f"CAN'T OPEN THIS FOLDER ({error.strerror or 'ERROR'})"
+                names.sort(key=lambda n: (n.startswith("."), n.lower()))
+                for name in names:
+                    items.append({"label": name, "path": os.path.join(path, name)})
+        elif mode == "scan":
+            state = self._scan_state or {}
+            found = state.get("found", {})
+            for game in GAMES:
+                if game["name"] in found:
+                    items.append({"label": game["name"], "path": sorted(found[game["name"]], key=len)[0],
+                                  "game": game})
+            for lib in state.get("libraries", []):
+                items.append({"label": "STEAM LIBRARY", "path": lib})
+        elif mode == "assign":
+            for game in GAMES:
+                items.append({"label": game["name"], "game": game,
+                              "installed": self.install_status.get(game["name"], False)})
+        fp["items"] = items
+        fp["sel"] = max(0, min(fp["sel"], len(items) - 1))
+        self._fp_clamp_scroll()
+
+    def _fp_clamp_scroll(self):
+        fp = self.fp
+        rows = self.FP_ROWS
+        count = len(fp["items"])
+        if fp["sel"] < fp["scroll"]:
+            fp["scroll"] = fp["sel"]
+        elif fp["sel"] >= fp["scroll"] + rows:
+            fp["scroll"] = fp["sel"] - rows + 1
+        fp["scroll"] = max(0, min(fp["scroll"], max(0, count - rows)))
+
+    def _fp_buttons(self):
+        """(label, callback, enabled) for the right-hand action column."""
+        fp = self.fp
+        mode = fp["mode"]
+        if mode == "list":
+            return [
+                ("SCAN A FOLDER", self._fp_start_browse, True),
+                ("REMOVE SELECTED", self._fp_remove_selected, bool(fp["items"])),
+                ("RESCAN", self._rescan_installs, True),
+                ("BACK TO GAMES", self.close_game_folders, True),
+            ]
+        if mode == "browse":
+            return [
+                ("SCAN THIS FOLDER", self._fp_scan_here, bool(fp["browse_path"])),
+                ("OPEN SELECTED", self._fp_open_selected, bool(fp["items"])),
+                ("PARENT FOLDER", self._fp_parent, self._parent_dir(fp["browse_path"]) is not None),
+                ("CANCEL", lambda: self._fp_set_mode("list", "buttons", ""), True),
+            ]
+        if mode == "scan":
+            return [("CANCEL SCAN", self._cancel_scan, True)]
+        if mode == "assign":
+            return [
+                ("ASSIGN TO GAME", self._fp_assign_selected, bool(fp["items"])),
+                ("CANCEL", lambda: self._fp_set_mode("list", "buttons"), True),
+            ]
+        return []
+
+    # ---------- actions ----------
+
+    def _fp_start_browse(self):
+        start = self.last_browse_dir if self.last_browse_dir and os.path.isdir(self.last_browse_dir) \
+            else os.path.expanduser("~")
+        self.fp["browse_path"] = os.path.normpath(start)
+        self._fp_set_mode("browse", "list", "")
+
+    def _fp_open(self, path):
+        fp = self.fp
+        fp["browse_path"] = path if path == "" else os.path.normpath(path)
+        fp["message"] = ""
+        fp["sel"] = 0
+        fp["scroll"] = 0
+        self._fp_reload_items()
+        self.request_draw()
+
+    def _fp_open_selected(self):
+        fp = self.fp
+        if fp["items"]:
+            self._fp_open(fp["items"][fp["sel"]]["path"])
+
+    def _fp_parent(self):
+        fp = self.fp
+        parent = self._parent_dir(fp["browse_path"])
+        if parent is None:
+            return
+        child = fp["browse_path"]
+        self._fp_open(parent)
+        # Keep the folder we came out of selected.
+        for index, item in enumerate(fp["items"]):
+            if not item.get("up") and os.path.normcase(item["path"]) == os.path.normcase(child or ""):
+                fp["sel"] = index
+                self._fp_clamp_scroll()
+                break
+
+    def _fp_scan_here(self):
+        path = self.fp["browse_path"]
+        if not path:
+            return
+        self.last_browse_dir = path
+        self._save_settings()
+        self._start_scan(path)
+
+    def _fp_remove_selected(self):
+        fp = self.fp
+        if not fp["items"]:
+            return
+        entry = fp["items"][fp["sel"]]
+        if entry["kind"] == "library":
+            self.custom_library_dirs = [p for p in self.custom_library_dirs if p != entry["key"]]
+        else:
+            self.custom_game_dirs.pop(entry["key"], None)
+        self._after_folder_change("REMOVED " + entry["label"])
+        if not fp["items"]:
+            fp["focus"] = "buttons"
+
+    def _fp_assign_selected(self):
+        fp = self.fp
+        if not fp["items"] or not fp["assign_path"]:
+            return
+        name = fp["items"][fp["sel"]]["game"]["name"]
+        self.custom_game_dirs[name] = fp["assign_path"]
+        fp["mode"] = "list"
+        self._after_folder_change("ASSIGNED FOLDER TO " + name)
+
+    def _fp_activate_row(self):
+        fp = self.fp
+        mode = fp["mode"]
+        if mode == "browse":
+            self._fp_open_selected()
+        elif mode == "assign":
+            self._fp_assign_selected()
+        elif mode == "list":
+            fp["focus"] = "buttons"
+            self.request_draw()
+
+    def _fp_activate_button(self, index=None):
+        buttons = self._fp_buttons()
+        if not buttons:
+            return
+        index = self.fp["btn"] if index is None else index
+        index = max(0, min(index, len(buttons) - 1))
+        _label, callback, enabled = buttons[index]
+        if enabled:
+            callback()
+
+    def _fp_back(self):
+        fp = self.fp
+        mode = fp["mode"]
+        if mode == "scan":
+            self._cancel_scan()
+        elif mode == "browse":
+            self._fp_set_mode("list", "buttons", "")
+        elif mode == "assign":
+            self._fp_set_mode("list", "buttons")
+        else:
+            self.close_game_folders()
+
+    def _fp_input(self, action):
+        """Keyboard / controller input while the folders page is open."""
+        fp = self.fp
+        if action in ("up", "down"):
+            step = -1 if action == "up" else 1
+            if fp["focus"] == "list" and fp["items"]:
+                fp["sel"] = max(0, min(len(fp["items"]) - 1, fp["sel"] + step))
+                self._fp_clamp_scroll()
+            elif fp["focus"] == "buttons":
+                count = len(self._fp_buttons())
+                fp["btn"] = max(0, min(count - 1, fp["btn"] + step))
+        elif action == "left":
+            if fp["items"]:
+                fp["focus"] = "list"
+        elif action == "right":
+            fp["focus"] = "buttons"
+        elif action == "switch":
+            fp["focus"] = "buttons" if fp["focus"] == "list" or not fp["items"] else "list"
+        elif action == "launch":
+            if fp["focus"] == "list" and fp["items"]:
+                self._fp_activate_row()
+            else:
+                self._fp_activate_button()
+            return
+        elif action == "back":
+            self._fp_back()
+            return
+        elif action == "up_folder":
+            if fp["mode"] == "browse":
+                self._fp_parent()
+            else:
+                self._fp_back()
+            return
+        elif action == "delete":
+            if fp["mode"] == "list":
+                self._fp_remove_selected()
+            return
+        elif action == "scan":
+            if fp["mode"] == "browse":
+                self._fp_scan_here()
+            elif fp["mode"] == "list":
+                self._fp_start_browse()
+            return
+        else:
+            return
+        self.request_draw()
+
+    # ---------- mouse ----------
+
+    def _fp_hit(self, x, y):
+        fp = self.fp
+        if 30 <= x <= 150 and 78 <= y <= 110:
+            return ("back", None)
+        for row in range(self.FP_ROWS):
+            index = fp["scroll"] + row
+            if index >= len(fp["items"]):
+                break
+            top = 140 + row * 50
+            if 30 <= x <= 730 and top <= y <= top + 42:
+                return ("row", index)
+        for index in range(len(self._fp_buttons())):
+            top = 140 + index * 50
+            if 750 <= x <= 1250 and top <= y <= top + 42:
+                return ("btn", index)
+        return None
+
+    def _fp_mouse_move(self, x, y):
+        hit = self._fp_hit(x, y)
+        if hit != self.fp["hover"]:
+            self.fp["hover"] = hit
+            self.request_draw()
+
+    def _fp_mouse_click(self, x, y):
+        fp = self.fp
+        hit = self._fp_hit(x, y)
+        if hit is None:
+            return
+        kind, index = hit
+        if kind == "back":
+            self._fp_back()
+        elif kind == "btn":
+            fp["focus"] = "buttons"
+            fp["btn"] = index
+            self._fp_activate_button(index)
+            self.request_draw()
+        elif kind == "row":
+            # First click selects, a second click on the selected row opens it
+            # (the same behaviour as the game list).
+            if fp["focus"] == "list" and fp["sel"] == index:
+                self._fp_activate_row()
+            else:
+                fp["focus"] = "list"
+                fp["sel"] = index
+                self.request_draw()
+
+    def mouse_wheel(self, event):
+        if self.page != "folders":
+            return
+        fp = self.fp
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            step = -1
+        else:
+            step = 1
+        if fp["items"]:
+            fp["focus"] = "list"
+            fp["sel"] = max(0, min(len(fp["items"]) - 1, fp["sel"] + step))
+            self._fp_clamp_scroll()
+            self.request_draw()
+
+    # ---------- drawing ----------
+
+    def _fit_text(self, value, size, max_width, bold=False, keep_end=False):
+        """Shorten value with an ellipsis so it fits max_width base pixels."""
+        scale = (self.canvas.winfo_width() / BASE_WIDTH + self.canvas.winfo_height() / BASE_HEIGHT) / 2.0
+        px = max(1, int(round(size * scale)))
+        key = (px, bold)
+        font = self._fit_fonts.get(key)
+        if font is None:
+            font = tkfont.Font(family="DejaVu Sans", size=px, weight="bold" if bold else "normal")
+            self._fit_fonts[key] = font
+        limit = max_width * self.canvas.winfo_width() / BASE_WIDTH
+        if font.measure(value) <= limit:
+            return value
+        lo, hi = 0, len(value)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            candidate = ("…" + value[-mid:]) if keep_end else (value[:mid] + "…")
+            if font.measure(candidate) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        return ("…" + value[-lo:]) if keep_end else (value[:lo] + "…")
+
+    def _draw_art_in(self, filename, x, y, w, h):
+        image = self.art_images.get(filename)
+        if image is None:
+            return
+        sx = self.canvas.winfo_width() / BASE_WIDTH
+        sy = self.canvas.winfo_height() / BASE_HEIGHT
+        tw, th = max(1, int(round(w * sx))), max(1, int(round(h * sy)))
+        key = (filename, tw, th)
+        shown = self.art_display_cache.get(key)
+        if shown is None:
+            iw, ih = image.size
+            scale = min(tw / iw, th / ih)
+            resized = image.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.Resampling.LANCZOS)
+            shown = ImageTk.PhotoImage(resized)
+            self.art_display_cache[key] = shown
+        px, py = self.canvas_point(x + (w - shown.width() / sx) / 2, y + (h - shown.height() / sy) / 2)
+        self.canvas.create_image(px, py, image=shown, anchor="nw", tags="ui")
+
+    def _fp_row_panel(self, index, top, selected, hovered):
+        left = 70 if selected else 30
+        self.rounded_panel(
+            left, top, 730, top + 42, PANEL_RADIUS,
+            DARK_GREEN if selected else DARK_GREY,
+            BRIGHT_GREEN if selected else (LIGHT_GREY if hovered else GREY),
+            2 if selected else 1,
+        )
+        if selected:
+            self.line(left - 16, top, left - 16, top + 42, BRIGHT_GREEN, 3)
+        return left
+
+    def draw_folders_page(self):
+        fp = self.fp
+        mode = fp["mode"]
+        hover = fp["hover"]
+        list_focus = fp["focus"] == "list"
+
+        # --- top bar: BACK, page title, installed count ---
+        back_hover = hover == ("back", None)
+        self.rounded_panel(30, 78, 150, 110, PANEL_RADIUS, DARK_GREY,
+                           LIGHT_GREY if back_hover else GREY, 1)
+        self.text(90, 94, "◀ BACK", WHITE if back_hover else LIGHT_GREY, 13, "center", True)
+
+        titles = {
+            "list": "GAME FOLDERS",
+            "browse": "CHOOSE A FOLDER TO SCAN",
+            "scan": "SCANNING FOR GAMES",
+            "assign": "WHICH GAME IS IN THIS FOLDER?",
+        }
+        self.rounded_panel(160, 78, 730, 110, PANEL_RADIUS, DARK_GREEN, BRIGHT_GREEN, 2)
+        self.text(445, 94, titles[mode], BRIGHT_GREEN, 13, "center", True)
+
+        installed = sum(1 for g in GAMES if self.install_status.get(g["name"], False))
+        self.rounded_panel(750, 78, 1250, 110, PANEL_RADIUS, DARK_GREY, GREY, 1)
+        self.text(1000, 94, f"{installed} OF {len(GAMES)} GAMES INSTALLED", LIGHT_GREY, 12, "center", True)
+
+        # --- left list ---
+        items = fp["items"]
+        if not items:
+            empty = {
+                "list": ("NO EXTRA FOLDERS YET", "CHOOSE SCAN A FOLDER TO SEARCH A DRIVE OR GAMES FOLDER"),
+                "browse": ("NO SUB FOLDERS HERE", "CHOOSE SCAN THIS FOLDER, OR GO TO THE PARENT FOLDER"),
+                "scan": ("SEARCHING…", "GAMES APPEAR HERE AS THEY ARE FOUND"),
+                "assign": ("NO GAMES", ""),
+            }[mode]
+            self.rounded_panel(30, 140, 730, 214, PANEL_RADIUS, DARK_GREY, GREY, 1)
+            self.text(380, 161, empty[0], LIGHT_GREY, 14, "center", True)
+            self.text(380, 192, empty[1], GREEN, 11, "center")
+        for row in range(self.FP_ROWS):
+            index = fp["scroll"] + row
+            if index >= len(items):
+                break
+            item = items[index]
+            top = 140 + row * 50
+            selected = list_focus and index == fp["sel"]
+            marked = (not list_focus) and index == fp["sel"] and mode in ("list", "browse", "assign")
+            hovered = hover == ("row", index)
+            left = self._fp_row_panel(index, top, selected, hovered)
+            if marked:
+                self.line(30, top + 4, 30, top + 38, GREEN, 3)
+            name_colour = BRIGHT_GREEN if selected else (WHITE if hovered else LIGHT_GREY)
+            text_width = 730 - left - 60
+
+            if mode in ("list", "scan") and item.get("path"):
+                self.text(left + 16, top + 14, self._fit_text(item["label"], 12, text_width, True),
+                          name_colour, 12, "w", True)
+                self.text(left + 16, top + 31, self._fit_text(item["path"], 9, text_width, keep_end=True),
+                          GREEN if selected else GREY, 9, "w")
+                ok = item.get("ok", True)
+                self.text(716, top + 21, "✓" if ok else "!", BRIGHT_GREEN if ok else LIGHT_GREY,
+                          16, "center", selected)
+            elif mode == "browse":
+                label = item["label"] if item.get("up") else "▸  " + item["label"]
+                self.text(left + 16, top + 21, self._fit_text(label, 15, text_width, selected),
+                          name_colour, 15, "w", selected)
+            else:  # assign
+                self.text(left + 16, top + 21, self._fit_text(item["label"], 15, text_width, selected),
+                          name_colour, 15, "w", selected)
+                ok = item.get("installed", False)
+                self.text(716, top + 21, "✓" if ok else "?", BRIGHT_GREEN if ok else GREY,
+                          16, "center", selected)
+
+        if fp["scroll"] > 0:
+            self.text(380, 128, "▲", BRIGHT_GREEN, 15, "center", True)
+        if fp["scroll"] + self.FP_ROWS < len(items):
+            self.text(380, 455, "▼", BRIGHT_GREEN, 15, "center", True)
+
+        # --- right action column ---
+        buttons = self._fp_buttons()
+        for index, (label, _callback, enabled) in enumerate(buttons):
+            top = 140 + index * 50
+            selected = (not list_focus) and index == fp["btn"]
+            hovered = hover == ("btn", index) and enabled
+            if not enabled:
+                fill, outline, colour, width = INFO_BG, DARK_GREY, GREY, 1
+            elif selected:
+                fill, outline, colour, width = DARK_GREEN, BRIGHT_GREEN, BRIGHT_GREEN, 2
+            else:
+                fill, outline, colour, width = DARK_GREY, (LIGHT_GREY if hovered else GREY), \
+                    (WHITE if hovered else LIGHT_GREY), 1
+            self.rounded_panel(750, top, 1250, top + 42, PANEL_RADIUS, fill, outline, width)
+            if selected:
+                self.text(772, top + 21, "▶", BRIGHT_GREEN, 12, "center", True)
+            self.text(1000, top + 21, label, colour, 14, "center", selected)
+
+        # Artwork for the game this page is about, under the buttons.
+        art_top = 140 + len(buttons) * 50 + 8
+        art_game = None
+        if items and mode in ("list", "scan", "assign"):
+            art_game = items[fp["sel"]].get("game")
+        if art_game is None:
+            art_game = self.current_game()
+        if art_game is not None and 610 - art_top > 80:
+            self._draw_art_in(art_game["image"], 750, art_top, 500, 610 - art_top)
+
+        # --- info panel (same place and style as the game info panel) ---
+        self.rounded_panel(30, 490, 730, 610, PANEL_RADIUS, INFO_BG, GREY, 1)
+        message = fp["message"]
+        if mode == "list":
+            if items:
+                item = items[fp["sel"]]
+                self.text(48, 510, self._fit_text(item["label"], 18, 660, True), BRIGHT_GREEN, 18, "w", True)
+                self.text(48, 540, self._fit_text(item["path"], 12, 660, keep_end=True), WHITE, 12)
+                kind = "STEAM LIBRARY — EVERY GAME IN IT IS DETECTED" if item["kind"] == "library" \
+                    else "GAME FOLDER — LAUNCHES THROUGH STEAM IF STEAM HAS IT, OTHERWISE FROM ITS .EXE"
+                self.text(48, 565, kind if item["ok"] else "FOLDER NOT FOUND", GREY, 10)
+            else:
+                self.text(48, 510, "GAME FOLDERS", BRIGHT_GREEN, 18, "w", True)
+                self.text(48, 540, "Steam's own libraries are always checked. Scan a drive or games", WHITE, 12)
+                self.text(48, 562, "folder to find Metal Gear games and Steam libraries anywhere else.", WHITE, 12)
+        elif mode == "browse":
+            path = fp["browse_path"]
+            self.text(48, 510, "CURRENT FOLDER", BRIGHT_GREEN, 18, "w", True)
+            self.text(48, 540, self._fit_text(path or "THIS PC — CHOOSE A DRIVE", 12, 660, keep_end=True), WHITE, 12)
+            self.text(48, 565, "SCAN THIS FOLDER searches it and every sub folder.", GREY, 10)
+        elif mode == "scan":
+            state = self._scan_state or {}
+            self.text(48, 510, f"SCANNING… {state.get('folders', 0)} FOLDERS", BRIGHT_GREEN, 18, "w", True)
+            self.text(48, 540, self._fit_text(state.get("current", ""), 11, 660, keep_end=True), WHITE, 11)
+            self.text(48, 565, "Looking for game executables and Steam libraries.", GREY, 10)
+        elif mode == "assign":
+            self.text(48, 510, "ASSIGN FOLDER", BRIGHT_GREEN, 18, "w", True)
+            self.text(48, 540, self._fit_text(fp["assign_path"] or "", 12, 660, keep_end=True), WHITE, 12)
+            self.text(48, 565, "Choose the game installed in this folder, or cancel.", GREY, 10)
+        if message:
+            self.text(48, 590, self._fit_text(message, 11, 660), GREEN, 11, "w", True)
 
     def _after_folder_change(self, message):
         current = self.current_game()
         self._save_settings()
         self.refresh_install_status()
+        if self.fp is not None:
+            self.fp["message"] = message
+            if self.fp["mode"] == "list":
+                self._fp_reload_items()
         self._apply_game_list_change(current["name"] if current else None)
-        self._refresh_folder_dialog(message)
 
     def _rescan_installs(self):
-        self._after_folder_change("RESCANNED")
-
-    def _browse_game_folder(self):
-        if getattr(self, "_scan_state", None) is not None:
-            return
-        parent = self._folder_dialog or self.root
-        path = filedialog.askdirectory(
-            parent=parent,
-            title="SELECT A FOLDER TO SCAN FOR METAL GEAR GAMES",
-            mustexist=True,
-        )
-        if not path:
-            return
-        self._start_scan(os.path.normpath(path))
+        self._after_folder_change("RESCANNED STEAM LIBRARIES AND FOLDERS")
 
     @staticmethod
     def _scan_worker(root, state):
@@ -2485,44 +2928,27 @@ class Launcher:
             "libraries": [], "found": {},
         }
         self._scan_state = state
-        self._set_folder_dialog_busy(True)
+        if self.fp is not None:
+            self._fp_set_mode("scan", "buttons", "")
         threading.Thread(target=self._scan_worker, args=(root, state), daemon=True).start()
         self.root.after(150, self._poll_scan)
 
     def _cancel_scan(self):
-        state = getattr(self, "_scan_state", None)
+        state = self._scan_state
         if state is not None:
             state["cancel"] = True
 
-    def _set_folder_dialog_busy(self, busy):
-        dialog = self._folder_dialog
-        if dialog is None:
-            return
-        for button in getattr(dialog, "_idle_buttons", []):
-            button.config(state="disabled" if busy else "normal")
-        cancel = getattr(dialog, "_cancel_button", None)
-        if cancel is not None:
-            if busy:
-                cancel.pack(side="right", padx=(0, 8))
-            else:
-                cancel.pack_forget()
-
     def _poll_scan(self):
-        state = getattr(self, "_scan_state", None)
+        state = self._scan_state
         if state is None:
             return
         if not state["done"]:
-            if self._folder_dialog is not None:
-                current = state["current"]
-                if len(current) > 70:
-                    current = "…" + current[-69:]
-                self._folder_dialog._status.config(
-                    text=f"SCANNING… {state['folders']} FOLDERS   {current}"
-                )
+            if self.page == "folders" and self.fp is not None and self.fp["mode"] == "scan":
+                self._fp_reload_items()
+                self.request_draw()
             self.root.after(150, self._poll_scan)
             return
         self._scan_state = None
-        self._set_folder_dialog_busy(False)
         self._finish_scan(state)
 
     def _finish_scan(self, state):
@@ -2558,15 +2984,19 @@ class Launcher:
             assigned.append(name)
 
         found_names = [g["name"] for g in GAMES if g["name"] in state["found"]]
-        if state["cancel"]:
-            prefix = "SCAN CANCELLED"
-        else:
-            prefix = f"SCANNED {state['folders']} FOLDERS"
+        prefix = "SCAN CANCELLED" if state["cancel"] else f"SCANNED {state['folders']} FOLDERS"
+        nothing = not found_names and not added_libs
 
-        if not found_names and not added_libs:
+        if self.fp is not None:
+            self.fp["mode"] = "list"
+            self.fp["focus"] = "buttons"
+            self.fp["btn"] = 0
+        if nothing:
             self._after_folder_change(prefix + " — NO GAMES FOUND")
-            if not state["cancel"]:
-                self._offer_manual_assign(state["root"])
+            if not state["cancel"] and self.fp is not None:
+                # Nothing recognised: offer to assign the folder by hand.
+                self.fp["assign_path"] = state["root"]
+                self._fp_set_mode("assign", "list", "NO GAMES FOUND — PICK ONE TO ASSIGN, OR CANCEL")
             return
 
         parts = [prefix]
@@ -2578,91 +3008,6 @@ class Launcher:
         if added_libs:
             parts.append(f"{added_libs} STEAM LIBRAR" + ("IES" if added_libs != 1 else "Y") + " ADDED")
         self._after_folder_change(" — ".join(parts))
-
-    def _offer_manual_assign(self, path):
-        parent = self._folder_dialog or self.root
-        if not messagebox.askyesno(
-            "NO GAMES FOUND",
-            "No Metal Gear games were found in:\n" + path +
-            "\n\nAssign this folder to a game manually?",
-            parent=parent,
-        ):
-            return
-        game_name = self._ask_game_for_folder(path)
-        if not game_name:
-            self._refresh_folder_dialog("NO GAME SELECTED — FOLDER NOT ADDED")
-            return
-        self.custom_game_dirs[game_name] = path
-        self._after_folder_change(f"ASSIGNED TO {game_name}")
-
-    def _ask_game_for_folder(self, path):
-        """Modal picker: which game is installed in this (non-Steam) folder?"""
-        parent = self._folder_dialog or self.root
-        picker = tk.Toplevel(parent)
-        picker.title("WHICH GAME IS IN THIS FOLDER?")
-        picker.configure(bg=BLACK)
-        picker.transient(parent)
-        try:
-            picker.attributes("-topmost", True)
-        except tk.TclError:
-            pass
-        tk.Label(
-            picker,
-            text="No Steam library was found for:\n" + path + "\n\nChoose the game installed in this folder:",
-            bg=BLACK, fg=LIGHT_GREY, font=("DejaVu Sans", 10), justify="left", wraplength=520,
-        ).pack(anchor="w", padx=14, pady=(12, 6))
-        listbox = tk.Listbox(
-            picker, height=len(GAMES), width=48, bg=DARK_GREY, fg=WHITE,
-            font=("DejaVu Sans", 10), selectbackground=DARK_GREEN,
-            selectforeground=BRIGHT_GREEN, bd=0, activestyle="none",
-            highlightthickness=1, highlightbackground=GREY,
-        )
-        for game in GAMES:
-            listbox.insert("end", game["name"])
-        listbox.pack(fill="both", expand=True, padx=14)
-        result = {"name": None}
-
-        def choose(_event=None):
-            sel = listbox.curselection()
-            if sel:
-                result["name"] = GAMES[sel[0]]["name"]
-            picker.destroy()
-            return "break"
-
-        row = tk.Frame(picker, bg=BLACK)
-        row.pack(fill="x", padx=14, pady=10)
-        for text, command in (("CANCEL", picker.destroy), ("ASSIGN", choose)):
-            tk.Button(
-                row, text=text, command=command, bg=DARK_GREY, fg=BRIGHT_GREEN,
-                activebackground=DARK_GREEN, activeforeground=BRIGHT_GREEN,
-                font=("DejaVu Sans", 10, "bold"), relief="flat", padx=12, pady=4,
-            ).pack(side="right", padx=(8, 0))
-        listbox.bind("<Double-Button-1>", choose)
-        listbox.bind("<Return>", choose)
-        listbox.selection_set(0)
-        listbox.focus_set()
-        try:
-            picker.grab_set()
-        except tk.TclError:
-            pass
-        picker.wait_window()
-        return result["name"]
-
-    def _remove_selected_folder(self):
-        dialog = self._folder_dialog
-        if dialog is None:
-            return
-        sel = dialog._listbox.curselection()
-        entries = getattr(dialog, "_entries", [])
-        if not sel or sel[0] >= len(entries):
-            self._refresh_folder_dialog("SELECT A FOLDER TO REMOVE")
-            return
-        kind, key, _text = entries[sel[0]]
-        if kind == "library":
-            self.custom_library_dirs = [p for p in self.custom_library_dirs if p != key]
-        else:
-            self.custom_game_dirs.pop(key, None)
-        self._after_folder_change("REMOVED")
 
     # ------------------------------------------------------------
     # IMAGE LOADING - TKINTER ONLY
@@ -3101,7 +3446,7 @@ class Launcher:
 
         x1, y1, x2, y2 = FOLDERS_BUTTON_RECT
         self.rounded_panel(x1, y1, x2, y2, PANEL_RADIUS, DARK_GREY, GREY, 1)
-        self.text((x1 + x2) / 2, 94, "GAME FOLDERS…", LIGHT_GREY, 12, "center", True)
+        self.text((x1 + x2) / 2, 94, "GAME FOLDERS", LIGHT_GREY, 12, "center", True)
 
     def draw_game_list(self):
         if not self.games:
@@ -3110,7 +3455,7 @@ class Launcher:
             message = "NO INSTALLED GAMES FOUND" if hint else "NO GAMES"
             self.text(380, 161, message, LIGHT_GREY, 14, "center", True)
             if hint:
-                self.text(380, 192, "PRESS H TO SHOW ALL, OR CTRL+O TO ADD GAME FOLDERS",
+                self.text(380, 192, "PRESS H TO SHOW ALL, OR CTRL+O TO SCAN FOR GAMES",
                           GREEN, 11, "center")
             return
         start = self.scroll_offset
@@ -3325,7 +3670,13 @@ class Launcher:
         x2, y2 = self.canvas_point(BASE_WIDTH, BASE_HEIGHT)
         self.canvas.create_rectangle(x1, y1, x2, y2, fill=BLACK, outline="", tags="ui")
         self.line(0, 635, BASE_WIDTH, 635, BLACK, 2)
-        if self.input_mode == "CONTROLLER":
+        if self.page == "folders":
+            if self.input_mode == "CONTROLLER":
+                controls = "D-PAD: MOVE   A: SELECT   BACK: GO BACK   LB: PARENT FOLDER   RB: SWITCH COLUMN   START: SCAN"
+            else:
+                controls = ("UP/DOWN: MOVE   LEFT/RIGHT: LIST / ACTIONS   ENTER: SELECT   BACKSPACE: PARENT FOLDER"
+                            "   S: SCAN   DEL: REMOVE   ESC: BACK")
+        elif self.input_mode == "CONTROLLER":
             controls = "D-PAD UP/DOWN: SELECT   D-PAD LEFT/RIGHT: FILTER   A: LAUNCH   LB/RB: FILTER   START: SORT   Y: HIDE UNINSTALLED"
         else:
             controls = "UP/DOWN: SELECT   LEFT/RIGHT: FILTER   ENTER/SPACE/X: LAUNCH   TAB: SORT   H: HIDE UNINSTALLED   CTRL+O: GAME FOLDERS"
@@ -3389,6 +3740,10 @@ class Launcher:
         else:
             self.canvas.tag_raise("scanlines")
         self.draw_header()
+        if self.page == "folders" and self.fp is not None:
+            self.draw_folders_page()
+            self.draw_footer()
+            return
         self.draw_filters()
         self.draw_game_list()
         self.draw_scroll_arrows()
@@ -3402,6 +3757,9 @@ class Launcher:
 
     def mouse_move(self, event):
         x, y = self.to_base(event.x, event.y)
+        if self.page == "folders" and self.fp is not None:
+            self._fp_mouse_move(x, y)
+            return
         hit = None
 
         start = self.scroll_offset
@@ -3420,6 +3778,9 @@ class Launcher:
 
     def mouse_click(self, event):
         x, y = self.to_base(event.x, event.y)
+        if self.page == "folders" and self.fp is not None:
+            self._fp_mouse_click(x, y)
+            return
 
         # Filters consume their click and cannot fall through to game rows.
         filter_rects = [

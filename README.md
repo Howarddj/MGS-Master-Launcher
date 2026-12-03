@@ -22,14 +22,14 @@ The launcher gives you several ways to organise and filter the games, including:
 - Import different controller mappings
 - Display the required keyboard/controller buttons at the bottom of the launcher
 - **Hide uninstalled games** (`H`, controller `Y`/`Triangle`, or the *HIDE UNINSTALLED* button)
-- **Browse for game installation folders** (`Ctrl+O`/`F2`, or the *GAME FOLDERS…* button)
+- **Game Folders page** (`Ctrl+O`/`F2`, or the *GAME FOLDERS* button) to scan for games anywhere on disk
 
 ### Game folders
 
 The launcher detects installs from Steam's own libraries automatically. To find
-games anywhere else, open **GAME FOLDERS…** and click **SCAN FOLDER…**. Pick a
-drive, your games folder or a Wine/Proton prefix: the launcher searches it and
-**every sub folder** for:
+games anywhere else, open the **GAME FOLDERS** page, choose **SCAN A FOLDER**,
+browse to a drive, your games folder or a Wine/Proton prefix, and choose
+**SCAN THIS FOLDER**. It searches that folder and **every sub folder** for:
 
 - Metal Gear game executables (e.g. `METAL GEAR SOLID2.exe`, `mgs4.exe`,
   `mgsvtpp.exe`) — each game found is marked installed; and
@@ -39,7 +39,20 @@ drive, your games folder or a Wine/Proton prefix: the launcher searches it and
 Copies Steam already has installed keep launching through Steam. Copies Steam
 doesn't know about are started from their own executable (through `wine` on
 Linux). Symlinks aren't followed, and the scan can be cancelled. If nothing is
-found you can assign the folder to a game by hand.
+found you can pick which game the folder contains.
+
+The page is part of the launcher itself (same background, artwork and theme)
+and works with keyboard, mouse or controller:
+
+| | Keyboard | Controller |
+|---|---|---|
+| Move | Arrow keys | D-pad |
+| Select / open | Enter | A |
+| Parent folder | Backspace | LB |
+| Switch list / actions | Left / Right, Tab | D-pad left/right, RB |
+| Scan | S | Start |
+| Remove folder | Delete | — |
+| Back | Esc | Back / View |
 
 Folders can be removed again from the same window. These options are saved to
 `launcher_settings.json` beside the launcher.
