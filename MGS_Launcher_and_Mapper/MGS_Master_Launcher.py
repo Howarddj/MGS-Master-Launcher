@@ -238,13 +238,15 @@ GAMES = [
 
 # Executables that identify each game's install folder when scanning.
 # Names come from the Master Collection versions on Steam (as used by the
-# MGSHDFix / MGSM2Fix community fixes) and the MGSV PC releases.
-# Matching is case-insensitive. MG and MG2 share one executable.
+# MGSHDFix / MGSM2Fix community fixes), the MGSV PC releases, and the older
+# PC ports (Metal Gear Tri-Pack: MGS Integral and MGS2 Substance).
+# Matching is case-insensitive; the first name listed is preferred.
+# MG and MG2 share one executable in the Master Collection.
 GAME_EXECUTABLES = {
-    "METAL GEAR": ["METAL GEAR.exe"],
+    "METAL GEAR": ["METAL GEAR.exe", "MetalGear.exe"],
     "METAL GEAR 2: SOLID SNAKE": ["METAL GEAR.exe"],
-    "METAL GEAR SOLID": ["METAL GEAR SOLID.exe"],
-    "METAL GEAR SOLID 2": ["METAL GEAR SOLID2.exe"],
+    "METAL GEAR SOLID": ["METAL GEAR SOLID.exe", "mgsi.exe"],
+    "METAL GEAR SOLID 2": ["METAL GEAR SOLID2.exe", "mgs2_sse.exe"],
     "METAL GEAR SOLID 3": ["METAL GEAR SOLID3.exe"],
     "METAL GEAR SOLID: PEACE WALKER": ["METAL GEAR SOLID PEACE WALKER.exe"],
     "METAL GEAR SOLID 4": ["mgs4.exe"],
@@ -364,6 +366,8 @@ class Launcher:
         self._fit_fonts = {}
         self._scan_state = None
         self.steam_installed = {}
+        # Short on-screen message (e.g. a failed launch): (text, expiry time).
+        self._notice = None
         self._load_settings()
 
         self._linux_input_devices = []
@@ -2025,12 +2029,21 @@ class Launcher:
         if not game:
             return
 
-        # A copy found by the folder scan that Steam doesn't have installed
-        # is started from its own executable.
+        # A copy found by the folder scan (or assigned by hand) that Steam
+        # doesn't have installed is started from its own executable.
         if not self.steam_installed.get(game["name"], False):
-            exe = self._game_executable(game["name"])
-            if exe and self._launch_executable(exe):
-                self.close_launcher()
+            folder = self.custom_game_dirs.get(game["name"])
+            if folder:
+                exe = self._game_executable(game["name"])
+                if exe is None:
+                    names = ", ".join(GAME_EXECUTABLES.get(game["name"], [])) or "a known .exe"
+                    self.show_notice(f"CAN'T LAUNCH: NO {names} FOUND IN {folder}")
+                    return
+                if self._launch_executable(exe):
+                    self.close_launcher()
+                    return
+                self.show_notice(f"CAN'T LAUNCH {os.path.basename(exe)}"
+                                 + ("" if os.name == "nt" else " — IS WINE INSTALLED?"))
                 return
 
         if not game["steam"]:
@@ -2186,20 +2199,35 @@ class Launcher:
             )
 
     def _game_executable(self, game_name):
-        """Path of the game's executable inside its assigned folder, if any."""
+        """Path of the game's executable in its assigned folder, if any.
+
+        Looks in the folder and up to three levels below it (e.g. MGS2
+        Substance keeps its exe in bin/), so assigning the game's top-level
+        folder by hand works too. Shallower matches win, then the order of
+        names in GAME_EXECUTABLES.
+        """
         folder = self.custom_game_dirs.get(game_name)
         if not folder or not os.path.isdir(folder):
             return None
-        wanted = {n.lower() for n in GAME_EXECUTABLES.get(game_name, [])}
-        try:
-            for entry in os.listdir(folder):
-                if entry.lower() in wanted:
-                    path = os.path.join(folder, entry)
-                    if os.path.isfile(path):
-                        return path
-        except OSError:
-            pass
-        return None
+        names = [n.lower() for n in GAME_EXECUTABLES.get(game_name, [])]
+        if not names:
+            return None
+        best = None
+        base_depth = os.path.normpath(folder).count(os.sep)
+        for dirpath, dirnames, filenames in os.walk(folder):
+            depth = os.path.normpath(dirpath).count(os.sep) - base_depth
+            if depth >= 3:
+                dirnames[:] = []
+            dirnames[:] = [d for d in dirnames if d.lower() not in SCAN_SKIP_DIRS]
+            for filename in filenames:
+                lower = filename.lower()
+                if lower in names:
+                    rank = (depth, names.index(lower))
+                    if best is None or rank < best[0]:
+                        best = (rank, os.path.join(dirpath, filename))
+            if best is not None and best[0][0] <= depth:
+                break
+        return best[1] if best else None
 
     def _launch_executable(self, exe):
         """Start a game executable directly (for copies Steam doesn't know)."""
@@ -2283,6 +2311,22 @@ class Launcher:
         self.mouse_selected_once = False
         self.load_selected_background()
         self.draw()
+
+    def show_notice(self, text, seconds=6.0):
+        print(text)
+        self._notice = (text, time.monotonic() + seconds)
+        self.request_draw()
+        self.root.after(int(seconds * 1000) + 50, self.request_draw)
+
+    def draw_notice(self):
+        if not self._notice:
+            return
+        text, expires = self._notice
+        if time.monotonic() > expires:
+            self._notice = None
+            return
+        self.rounded_panel(30, 594, 1250, 628, PANEL_RADIUS, DARK_GREEN, BRIGHT_GREEN, 2)
+        self.text(640, 611, self._fit_text(text, 12, 1180, True), BRIGHT_GREEN, 12, "center", True)
 
     def toggle_hide_uninstalled(self, event=None):
         current = self.current_game()
@@ -3743,6 +3787,7 @@ class Launcher:
         if self.page == "folders" and self.fp is not None:
             self.draw_folders_page()
             self.draw_footer()
+            self.draw_notice()
             return
         self.draw_filters()
         self.draw_game_list()
@@ -3750,6 +3795,7 @@ class Launcher:
         self.draw_info()
         self.draw_right_artwork()
         self.draw_footer()
+        self.draw_notice()
 
     # ------------------------------------------------------------
     # MOUSE

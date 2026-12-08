@@ -32,7 +32,7 @@ browse to a drive, your games folder or a Wine/Proton prefix, and choose
 **SCAN THIS FOLDER**. It searches that folder and **every sub folder** for:
 
 - Metal Gear game executables (e.g. `METAL GEAR SOLID2.exe`, `mgs4.exe`,
-  `mgsvtpp.exe`) — each game found is marked installed; and
+  `mgsvtpp.exe`, and the older PC ports' `mgsi.exe`, `mgs2_sse.exe`, `MetalGear.exe`) — each game found is marked installed; and
 - Steam libraries (folders containing `steamapps`) — added so every game in
   them is detected.
 

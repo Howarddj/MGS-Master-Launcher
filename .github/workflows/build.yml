@@ -93,8 +93,8 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: MGS Master Launcher ${{ steps.ver.outputs.tag }}
           body: |
-            - Game Folders is now a page inside the launcher (same background, artwork and theme), with a built-in folder browser - no pop-up windows - and full keyboard / mouse / controller support
-            - Scan a folder and all sub folders for Metal Gear games and Steam libraries; games outside Steam launch from their own executable (Wine on Linux)
-            - Hide uninstalled games (H / controller Y / button)
-            - Fix: Metal Gear and Metal Gear 2 now use their own Steam app (2131680) for install detection and launching
+            - Recognises the older PC ports (Metal Gear Tri-Pack: MetalGear.exe, MGS Integral mgsi.exe, MGS2 Substance mgs2_sse.exe) when scanning and launching
+            - A game folder assigned by hand now finds the game's .exe in sub folders too (e.g. MGS2 Substance's bin folder)
+            - Failed launches show a message on screen instead of silently falling back to Steam
+            - Game Folders page with scanning, built-in folder browser, hide uninstalled games
           files: packages/*
