@@ -54,6 +54,15 @@ and works with keyboard, mouse or controller:
 | Remove folder | Delete | — |
 | Back | Esc | Back / View |
 
+### Choosing a game's .exe
+
+For a game installed anywhere else, open **GAME FOLDERS** and choose
+**CHOOSE GAME .EXE** (or press `E` on the game list to set the selected game),
+then browse to its `.exe`. A chosen `.exe` is always used to launch that game,
+ahead of scanned folders and Steam. On the Linux build, Windows games are
+started inside the Wine prefix they live in (with `umu-run` for Proton/Lutris
+prefixes when available, otherwise `wine`).
+
 Folders can be removed again from the same window. These options are saved to
 `launcher_settings.json` beside the launcher.
 

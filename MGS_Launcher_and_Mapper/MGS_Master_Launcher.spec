@@ -19,7 +19,7 @@ SOURCE = str(ROOT / "MGS_Master_Launcher.py")
 # EXEs with no version info look more suspicious to some antivirus heuristics.
 # Change AUTHOR to your name or handle before building.
 AUTHOR = "Unofficial fan project"
-VERSION = "1.4.0.0"
+VERSION = "1.5.0.0"
 
 
 def write_version_file(exe_name, description):

@@ -93,8 +93,8 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: MGS Master Launcher ${{ steps.ver.outputs.tag }}
           body: |
-            - Recognises the older PC ports (Metal Gear Tri-Pack: MetalGear.exe, MGS Integral mgsi.exe, MGS2 Substance mgs2_sse.exe) when scanning and launching
-            - A game folder assigned by hand now finds the game's .exe in sub folders too (e.g. MGS2 Substance's bin folder)
-            - Failed launches show a message on screen instead of silently falling back to Steam
-            - Game Folders page with scanning, built-in folder browser, hide uninstalled games
+            - Choose any .exe for any game (Game Folders > CHOOSE GAME .EXE, or press E on the game list); a chosen .exe is always used to launch that game, from any folder or Wine prefix
+            - Linux build: Windows games start inside the Wine prefix they're installed in (umu-run for Proton/Lutris prefixes, otherwise wine) instead of ~/.wine
+            - Recognises the older PC ports (Metal Gear Tri-Pack: MetalGear.exe, mgsi.exe, mgs2_sse.exe) when scanning
+            - Failed launches show a message on screen
           files: packages/*

@@ -359,6 +359,9 @@ class Launcher:
         self.custom_library_dirs = []
         # Manually assigned per-game installation folders: {game name: path}.
         self.custom_game_dirs = {}
+        # Executables chosen by hand for a game: {game name: exe path}.
+        # A chosen exe wins over scanned folders and Steam.
+        self.custom_game_exes = {}
         # "games" (main list) or "folders" (Game Folders page).
         self.page = "games"
         self.fp = None
@@ -488,6 +491,8 @@ class Launcher:
         bind_target("<Control-o>", self.open_game_folders)
         bind_target("<Control-O>", self.open_game_folders)
         bind_target("<F2>", self.open_game_folders)
+        bind_target("<KeyPress-e>", lambda e: self._keyboard_action("choose_exe", self.choose_exe_for_current))
+        bind_target("<KeyPress-E>", lambda e: self._keyboard_action("choose_exe", self.choose_exe_for_current))
         bind_target("<BackSpace>", lambda e: self._keyboard_action("up_folder", None))
         bind_target("<Delete>", lambda e: self._keyboard_action("delete", None))
         bind_target("<KeyPress-s>", lambda e: self._keyboard_action("scan", None) if self.page == "folders" else None)
@@ -917,7 +922,7 @@ class Launcher:
         self.input_mode = "KEYBOARD"
         self.last_input_time = time.monotonic()
         if self.page == "folders":
-            page_actions = {"sort": "switch", "toggle_installed": None, "filter": None}
+            page_actions = {"sort": "switch", "toggle_installed": None, "filter": None, "choose_exe": None}
             action = page_actions.get(action, action)
             if action:
                 self._fp_input(action)
@@ -2029,6 +2034,19 @@ class Launcher:
         if not game:
             return
 
+        # An exe chosen by hand always wins: any game, any location.
+        chosen = self.custom_game_exes.get(game["name"])
+        if chosen:
+            if not os.path.isfile(chosen):
+                self.show_notice(f"CAN'T LAUNCH: CHOSEN EXE NOT FOUND — {chosen}")
+                return
+            if self._launch_executable(chosen):
+                self.close_launcher()
+                return
+            self.show_notice(f"CAN'T LAUNCH {os.path.basename(chosen)}"
+                             + ("" if os.name == "nt" else " — IS WINE INSTALLED?"))
+            return
+
         # A copy found by the folder scan (or assigned by hand) that Steam
         # doesn't have installed is started from its own executable.
         if not self.steam_installed.get(game["name"], False):
@@ -2194,8 +2212,11 @@ class Launcher:
                 on_steam = checked[app_id]
             self.steam_installed[game["name"]] = on_steam
             manual_dir = self.custom_game_dirs.get(game["name"])
-            self.install_status[game["name"]] = on_steam or bool(
-                manual_dir and os.path.isdir(manual_dir)
+            manual_exe = self.custom_game_exes.get(game["name"])
+            self.install_status[game["name"]] = (
+                on_steam
+                or bool(manual_dir and os.path.isdir(manual_dir))
+                or bool(manual_exe and os.path.isfile(manual_exe))
             )
 
     def _game_executable(self, game_name):
@@ -2206,6 +2227,9 @@ class Launcher:
         folder by hand works too. Shallower matches win, then the order of
         names in GAME_EXECUTABLES.
         """
+        chosen = self.custom_game_exes.get(game_name)
+        if chosen and os.path.isfile(chosen):
+            return chosen
         folder = self.custom_game_dirs.get(game_name)
         if not folder or not os.path.isdir(folder):
             return None
@@ -2229,21 +2253,59 @@ class Launcher:
                 break
         return best[1] if best else None
 
+    @staticmethod
+    def _wine_prefix_for(exe):
+        """The Wine prefix an exe lives in (folder holding drive_c and
+        system.reg), or None. Lets the Linux build start a game inside the
+        prefix it was installed in (e.g. a Lutris prefix) instead of ~/.wine."""
+        current = os.path.dirname(os.path.abspath(exe))
+        while True:
+            if os.path.basename(current).lower() == "drive_c":
+                prefix = os.path.dirname(current)
+                if os.path.isfile(os.path.join(prefix, "system.reg")):
+                    return prefix
+            parent = os.path.dirname(current)
+            if parent == current:
+                return None
+            current = parent
+
+    def _linux_exe_command(self, exe):
+        """(command, extra environment) to run a Windows exe on Linux."""
+        env = {}
+        prefix = self._wine_prefix_for(exe)
+        if prefix:
+            env["WINEPREFIX"] = prefix
+        # Prefixes made by Proton/umu (Lutris' default runner) have a
+        # "steamuser" account; running them with plain Wine can upgrade or
+        # break them, so use umu-run when it's available.
+        proton_prefix = bool(prefix) and os.path.isdir(os.path.join(prefix, "drive_c", "users", "steamuser"))
+        umu = shutil.which("umu-run") or next(
+            (p for p in (os.path.expanduser("~/.local/share/lutris/runtime/umu/umu-run"),)
+             if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+        if proton_prefix and umu:
+            env.setdefault("GAMEID", "umu-default")
+            return [umu, exe], env
+        runner = shutil.which("wine") or shutil.which("wine64")
+        if not runner:
+            return None, env
+        return [runner, exe], env
+
     def _launch_executable(self, exe):
         """Start a game executable directly (for copies Steam doesn't know)."""
         folder = os.path.dirname(exe)
+        env = None
         if os.name == "nt":
             command = [exe]
         else:
-            # Linux: run the Windows build through Wine/Proton's wine if present.
-            runner = shutil.which("wine") or shutil.which("wine64")
-            if not runner:
+            command, extra = self._linux_exe_command(exe)
+            if not command:
                 return False
-            command = [runner, exe]
+            env = dict(os.environ, **extra)
         try:
             subprocess.Popen(
                 command,
                 cwd=folder,
+                env=env,
                 start_new_session=(os.name != "nt"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -2270,19 +2332,26 @@ class Launcher:
         libs = data.get("library_dirs", [])
         if isinstance(libs, list):
             self.custom_library_dirs = [str(p) for p in libs if isinstance(p, str) and p]
-        game_dirs = data.get("game_dirs", {})
-        if isinstance(game_dirs, dict):
-            known = {g["name"] for g in GAMES}
-            self.custom_game_dirs = {
-                str(k): str(v) for k, v in game_dirs.items()
+        known = {g["name"] for g in GAMES}
+
+        def game_paths(key):
+            value = data.get(key, {})
+            if not isinstance(value, dict):
+                return {}
+            return {
+                str(k): str(v) for k, v in value.items()
                 if k in known and isinstance(v, str) and v
             }
+
+        self.custom_game_dirs = game_paths("game_dirs")
+        self.custom_game_exes = game_paths("game_exes")
 
     def _save_settings(self):
         data = {
             "hide_uninstalled": self.hide_uninstalled,
             "library_dirs": self.custom_library_dirs,
             "game_dirs": self.custom_game_dirs,
+            "game_exes": self.custom_game_exes,
             "last_browse_dir": self.last_browse_dir,
         }
         try:
@@ -2368,6 +2437,10 @@ class Launcher:
             entries.append({"kind": "library", "key": path, "label": "STEAM LIBRARY",
                             "path": path, "ok": os.path.isdir(path), "game": None})
         for game in GAMES:
+            path = self.custom_game_exes.get(game["name"])
+            if path:
+                entries.append({"kind": "exe", "key": game["name"], "label": game["name"] + "  ·  CHOSEN EXE",
+                                "path": path, "ok": os.path.isfile(path), "game": game})
             path = self.custom_game_dirs.get(game["name"])
             if path:
                 entries.append({"kind": "game", "key": game["name"], "label": game["name"],
@@ -2389,6 +2462,14 @@ class Launcher:
         self._fp_reload_items()
         self.draw()
         return "break"
+
+    def choose_exe_for_current(self):
+        """Shortcut from the game list: choose the selected game's .exe."""
+        game = self.current_game()
+        if game is None:
+            return
+        self.open_game_folders()
+        self.start_exe_pick(game["name"])
 
     def close_game_folders(self):
         if self._scan_state is not None:
@@ -2449,17 +2530,27 @@ class Launcher:
                     items.append({"label": drive, "path": drive})
             else:
                 names = []
+                exes = []
+                picking = bool(fp.get("exe_for"))
                 try:
                     with os.scandir(path) as it:
                         for entry in it:
                             try:
                                 if entry.is_dir():
                                     names.append(entry.name)
+                                elif picking and entry.name.lower().endswith(".exe") and entry.is_file():
+                                    exes.append(entry.name)
                             except OSError:
                                 continue
                 except OSError as error:
                     fp["message"] = f"CAN'T OPEN THIS FOLDER ({error.strerror or 'ERROR'})"
                 names.sort(key=lambda n: (n.startswith("."), n.lower()))
+                # When choosing a game's exe, its known names come first.
+                known = {n.lower() for n in GAME_EXECUTABLES.get(fp.get("exe_for") or "", [])}
+                exes.sort(key=lambda n: (n.lower() not in known, n.lower()))
+                for name in exes:
+                    items.append({"label": name, "path": os.path.join(path, name), "exe": True,
+                                  "known": name.lower() in known})
                 for name in names:
                     items.append({"label": name, "path": os.path.join(path, name)})
         elif mode == "scan":
@@ -2471,7 +2562,7 @@ class Launcher:
                                   "game": game})
             for lib in state.get("libraries", []):
                 items.append({"label": "STEAM LIBRARY", "path": lib})
-        elif mode == "assign":
+        elif mode in ("assign", "pickgame"):
             for game in GAMES:
                 items.append({"label": game["name"], "game": game,
                               "installed": self.install_status.get(game["name"], False)})
@@ -2496,9 +2587,23 @@ class Launcher:
         if mode == "list":
             return [
                 ("SCAN A FOLDER", self._fp_start_browse, True),
+                ("CHOOSE GAME .EXE", lambda: self._fp_set_mode("pickgame", "list", ""), True),
                 ("REMOVE SELECTED", self._fp_remove_selected, bool(fp["items"])),
                 ("RESCAN", self._rescan_installs, True),
                 ("BACK TO GAMES", self.close_game_folders, True),
+            ]
+        if mode == "browse" and fp.get("exe_for"):
+            current = fp["items"][fp["sel"]] if fp["items"] else {}
+            return [
+                ("USE SELECTED EXE", self._fp_use_selected_exe, bool(current.get("exe"))),
+                ("OPEN FOLDER", self._fp_open_selected, bool(current) and not current.get("exe")),
+                ("PARENT FOLDER", self._fp_parent, self._parent_dir(fp["browse_path"]) is not None),
+                ("CANCEL", self._fp_cancel_exe_pick, True),
+            ]
+        if mode == "pickgame":
+            return [
+                ("CHOOSE ITS .EXE", self._fp_pickgame_selected, bool(fp["items"])),
+                ("CANCEL", lambda: self._fp_set_mode("list", "buttons", ""), True),
             ]
         if mode == "browse":
             return [
@@ -2531,6 +2636,8 @@ class Launcher:
         fp["sel"] = 0
         fp["scroll"] = 0
         self._fp_reload_items()
+        if fp.get("exe_for"):
+            self._fp_select_exe()
         self.request_draw()
 
     def _fp_open_selected(self):
@@ -2567,6 +2674,8 @@ class Launcher:
         entry = fp["items"][fp["sel"]]
         if entry["kind"] == "library":
             self.custom_library_dirs = [p for p in self.custom_library_dirs if p != entry["key"]]
+        elif entry["kind"] == "exe":
+            self.custom_game_exes.pop(entry["key"], None)
         else:
             self.custom_game_dirs.pop(entry["key"], None)
         self._after_folder_change("REMOVED " + entry["label"])
@@ -2582,11 +2691,70 @@ class Launcher:
         fp["mode"] = "list"
         self._after_folder_change("ASSIGNED FOLDER TO " + name)
 
+    def start_exe_pick(self, game_name):
+        """Open the folder browser to choose game_name's executable."""
+        fp = self.fp
+        fp["exe_for"] = game_name
+        current = self.custom_game_exes.get(game_name) or self._game_executable(game_name)
+        if current and os.path.isdir(os.path.dirname(current)):
+            start = os.path.dirname(current)
+        elif self.custom_game_dirs.get(game_name) and os.path.isdir(self.custom_game_dirs[game_name]):
+            start = self.custom_game_dirs[game_name]
+        elif self.last_browse_dir and os.path.isdir(self.last_browse_dir):
+            start = self.last_browse_dir
+        else:
+            start = os.path.expanduser("~")
+        fp["browse_path"] = os.path.normpath(start)
+        self._fp_set_mode("browse", "list", "")
+        self._fp_select_exe(current)
+
+    def _fp_select_exe(self, current=None):
+        """In the exe picker, pre-select the current choice, else the
+        first .exe in the folder (the game's known names sort first)."""
+        fp = self.fp
+        for index, item in enumerate(fp["items"]):
+            if current and os.path.normcase(item["path"]) == os.path.normcase(current):
+                fp["sel"] = index
+                break
+        else:
+            for index, item in enumerate(fp["items"]):
+                if item.get("exe"):
+                    fp["sel"] = index
+                    break
+        self._fp_clamp_scroll()
+
+    def _fp_pickgame_selected(self):
+        fp = self.fp
+        if fp["items"]:
+            self.start_exe_pick(fp["items"][fp["sel"]]["game"]["name"])
+
+    def _fp_use_selected_exe(self):
+        fp = self.fp
+        if not fp["items"] or not fp.get("exe_for"):
+            return
+        item = fp["items"][fp["sel"]]
+        if not item.get("exe"):
+            return
+        name = fp.pop("exe_for")
+        self.custom_game_exes[name] = item["path"]
+        self.last_browse_dir = os.path.dirname(item["path"])
+        fp["mode"] = "list"
+        fp["focus"] = "buttons"
+        self._after_folder_change(f"{name} WILL LAUNCH {item['label']}")
+
+    def _fp_cancel_exe_pick(self):
+        self.fp.pop("exe_for", None)
+        self._fp_set_mode("list", "buttons", "")
+
     def _fp_activate_row(self):
         fp = self.fp
         mode = fp["mode"]
-        if mode == "browse":
+        if mode == "browse" and fp.get("exe_for") and fp["items"] and fp["items"][fp["sel"]].get("exe"):
+            self._fp_use_selected_exe()
+        elif mode == "browse":
             self._fp_open_selected()
+        elif mode == "pickgame":
+            self._fp_pickgame_selected()
         elif mode == "assign":
             self._fp_assign_selected()
         elif mode == "list":
@@ -2608,9 +2776,11 @@ class Launcher:
         mode = fp["mode"]
         if mode == "scan":
             self._cancel_scan()
+        elif mode == "browse" and fp.get("exe_for"):
+            self._fp_cancel_exe_pick()
         elif mode == "browse":
             self._fp_set_mode("list", "buttons", "")
-        elif mode == "assign":
+        elif mode in ("assign", "pickgame"):
             self._fp_set_mode("list", "buttons")
         else:
             self.close_game_folders()
@@ -2653,6 +2823,8 @@ class Launcher:
                 self._fp_remove_selected()
             return
         elif action == "scan":
+            if fp["mode"] == "browse" and fp.get("exe_for"):
+                return
             if fp["mode"] == "browse":
                 self._fp_scan_here()
             elif fp["mode"] == "list":
@@ -2795,9 +2967,13 @@ class Launcher:
             "browse": "CHOOSE A FOLDER TO SCAN",
             "scan": "SCANNING FOR GAMES",
             "assign": "WHICH GAME IS IN THIS FOLDER?",
+            "pickgame": "CHOOSE A GAME TO SET ITS .EXE",
         }
+        title = titles[mode]
+        if mode == "browse" and fp.get("exe_for"):
+            title = "CHOOSE THE .EXE FOR " + fp["exe_for"]
         self.rounded_panel(160, 78, 730, 110, PANEL_RADIUS, DARK_GREEN, BRIGHT_GREEN, 2)
-        self.text(445, 94, titles[mode], BRIGHT_GREEN, 13, "center", True)
+        self.text(445, 94, self._fit_text(title, 13, 550, True), BRIGHT_GREEN, 13, "center", True)
 
         installed = sum(1 for g in GAMES if self.install_status.get(g["name"], False))
         self.rounded_panel(750, 78, 1250, 110, PANEL_RADIUS, DARK_GREY, GREY, 1)
@@ -2811,6 +2987,7 @@ class Launcher:
                 "browse": ("NO SUB FOLDERS HERE", "CHOOSE SCAN THIS FOLDER, OR GO TO THE PARENT FOLDER"),
                 "scan": ("SEARCHING…", "GAMES APPEAR HERE AS THEY ARE FOUND"),
                 "assign": ("NO GAMES", ""),
+                "pickgame": ("NO GAMES", ""),
             }[mode]
             self.rounded_panel(30, 140, 730, 214, PANEL_RADIUS, DARK_GREY, GREY, 1)
             self.text(380, 161, empty[0], LIGHT_GREY, 14, "center", True)
@@ -2822,7 +2999,7 @@ class Launcher:
             item = items[index]
             top = 140 + row * 50
             selected = list_focus and index == fp["sel"]
-            marked = (not list_focus) and index == fp["sel"] and mode in ("list", "browse", "assign")
+            marked = (not list_focus) and index == fp["sel"] and mode in ("list", "browse", "assign", "pickgame")
             hovered = hover == ("row", index)
             left = self._fp_row_panel(index, top, selected, hovered)
             if marked:
@@ -2839,9 +3016,14 @@ class Launcher:
                 self.text(716, top + 21, "✓" if ok else "!", BRIGHT_GREEN if ok else LIGHT_GREY,
                           16, "center", selected)
             elif mode == "browse":
-                label = item["label"] if item.get("up") else "▸  " + item["label"]
+                if item.get("exe"):
+                    label = "◆  " + item["label"]
+                    colour = name_colour if selected else (BRIGHT_GREEN if item.get("known") else GREEN)
+                else:
+                    label = item["label"] if item.get("up") else "▸  " + item["label"]
+                    colour = name_colour
                 self.text(left + 16, top + 21, self._fit_text(label, 15, text_width, selected),
-                          name_colour, 15, "w", selected)
+                          colour, 15, "w", selected)
             else:  # assign
                 self.text(left + 16, top + 21, self._fit_text(item["label"], 15, text_width, selected),
                           name_colour, 15, "w", selected)
@@ -2875,8 +3057,10 @@ class Launcher:
         # Artwork for the game this page is about, under the buttons.
         art_top = 140 + len(buttons) * 50 + 8
         art_game = None
-        if items and mode in ("list", "scan", "assign"):
+        if items and mode in ("list", "scan", "assign", "pickgame"):
             art_game = items[fp["sel"]].get("game")
+        if art_game is None and fp.get("exe_for"):
+            art_game = next((g for g in GAMES if g["name"] == fp["exe_for"]), None)
         if art_game is None:
             art_game = self.current_game()
         if art_game is not None and 610 - art_top > 80:
@@ -2890,9 +3074,12 @@ class Launcher:
                 item = items[fp["sel"]]
                 self.text(48, 510, self._fit_text(item["label"], 18, 660, True), BRIGHT_GREEN, 18, "w", True)
                 self.text(48, 540, self._fit_text(item["path"], 12, 660, keep_end=True), WHITE, 12)
-                kind = "STEAM LIBRARY — EVERY GAME IN IT IS DETECTED" if item["kind"] == "library" \
-                    else "GAME FOLDER — LAUNCHES THROUGH STEAM IF STEAM HAS IT, OTHERWISE FROM ITS .EXE"
-                self.text(48, 565, kind if item["ok"] else "FOLDER NOT FOUND", GREY, 10)
+                kind = {
+                    "library": "STEAM LIBRARY — EVERY GAME IN IT IS DETECTED",
+                    "exe": "CHOSEN EXE — ALWAYS USED TO LAUNCH THIS GAME",
+                }.get(item["kind"], "GAME FOLDER — LAUNCHES THROUGH STEAM IF STEAM HAS IT, OTHERWISE FROM ITS .EXE")
+                missing = "FILE NOT FOUND" if item["kind"] == "exe" else "FOLDER NOT FOUND"
+                self.text(48, 565, kind if item["ok"] else missing, GREY, 10)
             else:
                 self.text(48, 510, "GAME FOLDERS", BRIGHT_GREEN, 18, "w", True)
                 self.text(48, 540, "Steam's own libraries are always checked. Scan a drive or games", WHITE, 12)
@@ -2901,12 +3088,19 @@ class Launcher:
             path = fp["browse_path"]
             self.text(48, 510, "CURRENT FOLDER", BRIGHT_GREEN, 18, "w", True)
             self.text(48, 540, self._fit_text(path or "THIS PC — CHOOSE A DRIVE", 12, 660, keep_end=True), WHITE, 12)
-            self.text(48, 565, "SCAN THIS FOLDER searches it and every sub folder.", GREY, 10)
+            if fp.get("exe_for"):
+                self.text(48, 565, "Pick the game's .exe (◆). Known names for this game are listed first.", GREY, 10)
+            else:
+                self.text(48, 565, "SCAN THIS FOLDER searches it and every sub folder.", GREY, 10)
         elif mode == "scan":
             state = self._scan_state or {}
             self.text(48, 510, f"SCANNING… {state.get('folders', 0)} FOLDERS", BRIGHT_GREEN, 18, "w", True)
             self.text(48, 540, self._fit_text(state.get("current", ""), 11, 660, keep_end=True), WHITE, 11)
             self.text(48, 565, "Looking for game executables and Steam libraries.", GREY, 10)
+        elif mode == "pickgame":
+            self.text(48, 510, "CHOOSE GAME .EXE", BRIGHT_GREEN, 18, "w", True)
+            self.text(48, 540, "Point a game at any .exe, in any folder or Wine prefix.", WHITE, 12)
+            self.text(48, 565, "A chosen .exe is always used to launch that game.", GREY, 10)
         elif mode == "assign":
             self.text(48, 510, "ASSIGN FOLDER", BRIGHT_GREEN, 18, "w", True)
             self.text(48, 540, self._fit_text(fp["assign_path"] or "", 12, 660, keep_end=True), WHITE, 12)
@@ -3723,7 +3917,7 @@ class Launcher:
         elif self.input_mode == "CONTROLLER":
             controls = "D-PAD UP/DOWN: SELECT   D-PAD LEFT/RIGHT: FILTER   A: LAUNCH   LB/RB: FILTER   START: SORT   Y: HIDE UNINSTALLED"
         else:
-            controls = "UP/DOWN: SELECT   LEFT/RIGHT: FILTER   ENTER/SPACE/X: LAUNCH   TAB: SORT   H: HIDE UNINSTALLED   CTRL+O: GAME FOLDERS"
+            controls = "UP/DOWN: SELECT   LEFT/RIGHT: FILTER   ENTER: LAUNCH   TAB: SORT   H: HIDE UNINSTALLED   E: SET GAME EXE   CTRL+O: GAME FOLDERS"
         self.text(
             BASE_WIDTH / 2,
             653,
